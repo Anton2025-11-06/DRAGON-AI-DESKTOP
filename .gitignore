@@ -1,0 +1,29 @@
+# 依赖
+node_modules/
+venv/
+
+# 构建 / 打包产物
+dist/
+dist-renderer/
+dist-electron/
+release/
+
+# 本地运行数据（应用与测试产生的 user-data 目录）
+user-data*/
+.runtime-test/
+
+# 随包离线运行时（由 scripts/prepare_offline_runtime.py 生成，体积大）
+resources/runtime/python/
+resources/runtime/node/
+resources/runtime/wheels/
+resources/runtime/*.zip
+
+# 临时验证截图（测试脚本运行时输出）
+ux-review-screenshots/
+
+# IDE / 系统 / Python 缓存
+.idea/
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store

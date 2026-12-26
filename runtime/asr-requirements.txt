@@ -1,0 +1,10 @@
+# 本地语音档（离线转写）的引擎依赖：不进 requirements.txt，按需装。
+#
+# 为什么单独一份：faster-whisper 会带进 ctranslate2 / onnxruntime / av 共几十 MB，
+# 首次启动的 core 阶段不该为它空等；用户在「模型配置 → 语音输入」点「安装本地引擎」
+# 时才由 bootstrap.install_asr_engine 装进 sidecar 自己那个 venv（离线 wheels 优先、
+# 联网回落，与工作台包同一套规矩）。
+#
+# 为什么不把这几个包也塞进随包 wheels：模型本身（75~145MB，从 hf-mirror 下）无论如何
+# 都要联网，把引擎离线带上省不掉那次联网，却把安装包撑大三分之一。
+faster-whisper>=1.1.0

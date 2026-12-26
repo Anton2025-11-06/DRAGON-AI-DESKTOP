@@ -1,0 +1,54 @@
+# DRAGON-AI Desktop 本地工作区常用 pip 依赖（个人工作台开箱即用）
+# 与 requirements.txt（sidecar 运行必需）分开：这里的包供本地 harness / Bash 工具
+# 在工作区做数据处理、文档生成、网页抓取、图表输出等任务时直接 import。
+# 全部要求 win_amd64 / cp313 有 wheel，由 prepare_offline_runtime.py 离线下载。
+
+# --- 数据与计算 ---
+numpy>=2.1
+pandas>=2.2
+python-dateutil>=2.9
+pytz>=2024.1
+
+# --- Office 文档 / 图片 ---
+openpyxl>=3.1
+python-docx>=1.1
+python-pptx>=1.0
+Pillow>=11.0
+reportlab>=4.2
+
+# --- PDF ---
+pypdf>=5.0
+pdfplumber>=0.11
+
+# --- 网络与网页 ---
+requests>=2.32
+beautifulsoup4>=4.12
+lxml>=5.2
+aiohttp>=3.11
+websockets>=13
+
+# --- 文本 / 模板 / 配置 ---
+PyYAML>=6.0
+Jinja2>=3.1
+markdown>=3.7
+python-dotenv>=1.0
+
+# --- 终端展示 / CLI ---
+rich>=13.9
+typer>=0.15
+click>=8.1
+tqdm>=4.67
+tabulate>=0.9
+humanize>=4.11
+
+# --- 编码 / 加密 / 二维码 ---
+cryptography>=44
+chardet>=5.2
+qrcode>=8.0
+
+# --- 数据库 / 调度 ---
+SQLAlchemy>=2.0
+APScheduler>=3.11
+
+# --- 图表 ---
+matplotlib>=3.9
