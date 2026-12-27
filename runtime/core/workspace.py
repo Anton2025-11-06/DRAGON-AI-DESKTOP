@@ -84,9 +84,15 @@ class LocalWorkspace:
         node = config.node_executable()
         pkgs = config.workspace_packages()
         pkg_text = "、".join(pkgs[:12]) + (f" 等 {len(pkgs)} 个" if len(pkgs) > 12 else "")
+        os_line = (
+            "- 操作系统：Windows。命令由 cmd.exe（`Bash` 工具）或原生 PowerShell（`PowerShell` 工具）执行；"
+            "不要使用 Linux 命令 / bash 语法（ls、cat、rm、find、grep、sed、awk、python3、heredoc 等）。\n"
+            if os.name == "nt" else ""
+        )
         return (
             "\n\n【本地工作区环境】\n"
             f"- 工作目录：{self.workdir}\n"
+            f"{os_line}"
             f"- Python：{py}\n"
             f"- Node.js：{node}\n"
             f"- npm / npx：{config.npm_executable()} / {config.npx_executable()}\n"

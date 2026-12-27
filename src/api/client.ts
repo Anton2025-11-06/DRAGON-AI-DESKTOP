@@ -677,7 +677,8 @@ export const api = {
   saveOrchAgent: (body: any) => request('/orch-agents', { method: 'POST', body }),
   deleteOrchAgent: (id: number) => request(`/orch-agents/${id}`, { method: 'DELETE' }),
   pushOrchAgent: (id: number) => request(`/orch-agents/${id}/sync-cloud`, { method: 'POST' }),
-  pullOrchAgents: (modes?: string[]) => request('/orch-agents/pull-cloud', { method: 'POST', body: { modes } }),
+  pullOrchAgents: (modes?: string[]) =>
+    request('/orch-agents/pull-cloud', { method: 'POST', body: { modes }, timeout: 120000 }),
 
   // connectors
   connectors: () => request<{ items: any[] }>('/connectors'),
@@ -761,5 +762,6 @@ export const api = {
   toggleTask: (id: number, enabled: boolean) =>
     request(`/tasks/${id}/toggle`, { method: 'POST', body: { enabled } }),
   runTaskNow: (id: number) => request(`/tasks/${id}/run`, { method: 'POST' }),
+  stopTask: (id: number) => request(`/tasks/${id}/stop`, { method: 'POST' }),
   taskRuns: (id: number) => request<{ items: any[] }>(`/tasks/${id}/runs`),
 };

@@ -297,6 +297,9 @@ def init_db() -> None:
         _CONN = sqlite3.connect(str(config.DB_PATH), check_same_thread=False, timeout=30)
         _CONN.row_factory = sqlite3.Row
         _CONN.executescript(SCHEMA)
+        # WAL 下 synchronous=NORMAL 不再每次 commit 都 fsync 日志，写吞吐高一个量级；
+        # 极端断电最多丢最后几个事务，本地桌面工具场景可接受
+        _CONN.execute("PRAGMA synchronous=NORMAL")
         _migrate()
         _seed_builtin_connectors()
         _CONN.commit()
@@ -499,17 +502,58 @@ def finish_turn(turn_id: str, *, status: str, content: str = "", thinking: str =
              turn_id, TURN_COMPLETED, TURN_FAILED, TURN_INTERRUPTED))
 
 
-def insert_trace(turn_id: str, step: dict) -> None:
-    fields = ("turn_id", "seq", "span_id", "parent_span_id", "kind", "agent",
-              "agent_label", "reply_id", "iteration", "tool", "tool_label",
-              "model_name", "arguments", "thinking", "result_text", "state",
-              "sources", "input_tokens", "output_tokens", "duration_ms",
-              "started_at", "finished_at", "error")
-    vals = [step.get(f) for f in fields]
+_TRACE_FIELDS = ("turn_id", "seq", "span_id", "parent_span_id", "kind", "agent",
+                 "agent_label", "reply_id", "iteration", "tool", "tool_label",
+                 "model_name", "arguments", "thinking", "result_text", "state",
+                 "sources", "input_tokens", "output_tokens", "duration_ms",
+                 "started_at", "finished_at", "error")
+
+
+def _trace_vals(turn_id: str, step: dict) -> list:
+    vals = [step.get(f) for f in _TRACE_FIELDS]
     vals[0] = turn_id
-    cols = ",".join(fields)
-    marks = ",".join("?" for _ in fields)
-    execute(f"INSERT INTO trace_steps({cols}) VALUES({marks})", tuple(vals))
+    return vals
+
+
+def insert_trace(turn_id: str, step: dict) -> None:
+    cols = ",".join(_TRACE_FIELDS)
+    marks = ",".join("?" for _ in _TRACE_FIELDS)
+    execute(f"INSERT INTO trace_steps({cols}) VALUES({marks})",
+            tuple(_trace_vals(turn_id, step)))
+
+
+def update_trace(turn_id: str, step: dict) -> None:
+    """按 (turn_id, seq) 更新已落库步骤：运行中增量刷新执行明细用。"""
+    fields = _TRACE_FIELDS[2:]  # turn_id / seq 作定位键，不参与 SET
+    sets = ",".join(f"{f}=?" for f in fields)
+    vals = _trace_vals(turn_id, step)[2:]
+    execute(f"UPDATE trace_steps SET {sets} WHERE turn_id=? AND seq=?",
+            tuple(vals) + (turn_id, step.get("seq")))
+
+
+def sync_trace_steps(turn_id: str, inserts: list[dict], updates: list[dict]) -> None:
+    """批量落库一轮执行明细：整批共用一个事务（一次 commit），
+    取代逐步骤 execute() 的逐条提交——多会话并发流式时逐条 fsync 会把事件循环拖死。"""
+    if not inserts and not updates:
+        return
+    cols = ",".join(_TRACE_FIELDS)
+    marks = ",".join("?" for _ in _TRACE_FIELDS)
+    ins_sql = f"INSERT INTO trace_steps({cols}) VALUES({marks})"
+    fields = _TRACE_FIELDS[2:]
+    sets = ",".join(f"{f}=?" for f in fields)
+    upd_sql = f"UPDATE trace_steps SET {sets} WHERE turn_id=? AND seq=?"
+    with _LOCK:
+        c = conn()
+        try:
+            for step in inserts:
+                c.execute(ins_sql, tuple(_trace_vals(turn_id, step)))
+            for step in updates:
+                c.execute(upd_sql, tuple(_trace_vals(turn_id, step)[2:])
+                          + (turn_id, step.get("seq")))
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
 
 
 def get_agent_state(user_key: str, agent_id: str, session_key: str) -> Optional[str]:

@@ -117,15 +117,6 @@ const SAMPLE_URL: Record<string, string> = {
   STREAMABLE_HTTP: 'https://mcp.example.com/mcp',
 };
 
-/** 常用连接器目录：一键预填表单，降低手填 URL 门槛 */
-const CATALOG = [
-  { name: '钉钉', url: '', hint: '云端同步后走 CLI 认证', type: 'SSE' },
-  { name: '飞书', url: '', hint: '云端同步后走 CLI 认证', type: 'SSE' },
-  { name: 'GitHub', url: 'https://api.githubcopilot.com/mcp/', hint: 'Streamable HTTP', type: 'STREAMABLE_HTTP' },
-  { name: 'Notion', url: 'https://mcp.notion.com/mcp', hint: 'Streamable HTTP', type: 'STREAMABLE_HTTP' },
-  { name: '腾讯文档', url: '', hint: '云端同步后走 CLI 认证', type: 'SSE' },
-];
-
 function isCliAuth(conn: any): boolean {
   return String(conn?.authType || '').toUpperCase() === 'CLI' && !!conn?.cloudId;
 }
@@ -452,20 +443,6 @@ export default function ConnectorsView() {
         </div>
       </div>
 
-      <div className="row catalog-row">
-        <span className="small faint">常用目录：</span>
-        {CATALOG.map((c) => (
-          <button key={c.name} className="chip chip-action" title={c.hint}
-            onClick={() => {
-              if (c.url) {
-                openNew({ name: c.name, type: c.type, url: c.url });
-              } else {
-                notify(`「${c.name}」建议先点「同步云端」拉取官方配置，再走认证`);
-              }
-            }}>{c.name}</button>
-        ))}
-      </div>
-
       <div className="grid conn-grid fixed-panels">
         <div className="card panel">
           <div className="row-between" style={{ marginBottom: 10 }}>
@@ -475,7 +452,7 @@ export default function ConnectorsView() {
           <div className="panel-scroll">
             {items.length === 0 && <div className="muted small" style={{ textAlign: 'center', padding: 18 }}>
               <div style={{ opacity: .55, marginBottom: 4 }}><Inbox size={18} /></div>
-              暂无连接器：同步云端，或从常用目录 / 自定义添加
+              暂无连接器：同步云端，或点「自定义连接器」添加
             </div>}
             <div className="conn-cards">
               {items.map((c) => {
@@ -567,7 +544,7 @@ export default function ConnectorsView() {
           </div>
           {!formOn ? (
             <div className="small muted" style={{ padding: '12px 4px', lineHeight: 1.7 }}>
-              点右上角「自定义连接器」或常用目录开始配置，字段与云端连接器管理页一致。<br />
+              点右上角「自定义连接器」开始配置，字段与云端连接器管理页一致。<br />
               连接类型：SSE / Streamable HTTP 填连接地址；STDIO 填启动命令与参数。<br />
               认证方式：无需认证 / 静态凭证 / OAuth 跳转 / 设备码授权 / CLI 托管登录；需要登录的连接保存后点行上的「连接认证」。<br />
               保存后点行上的测试按钮可测试连接、查看工具数量与详情，并对单个工具做调用测试。<br />

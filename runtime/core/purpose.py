@@ -13,8 +13,11 @@ PURPOSE_DESCRIPTION = (
     "一句话说明这次调用要做什么、结果用来干什么（这句话会直接展示给用户看）。"
     "中文、不超过 40 字、动词开头；写目的而不是复述参数。"
 )
-_PURPOSE_ALIAS: dict[str, str] = {"Bash": "description"}
-_PURPOSE_REPLACES: dict[str, tuple[str, ...]] = {"Bash": ("description",)}
+_PURPOSE_ALIAS: dict[str, str] = {"Bash": "description", "PowerShell": "description"}
+_PURPOSE_REPLACES: dict[str, tuple[str, ...]] = {
+    "Bash": ("description",),
+    "PowerShell": ("description",),
+}
 PURPOSE_MAX_CHARS = 200
 
 

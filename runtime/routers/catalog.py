@@ -966,18 +966,27 @@ async def pull_orch_agents(body: dict = None):
             if str(e) in (AUTH_MISSING_MESSAGE, AUTH_EXPIRED_MESSAGE):
                 break
             continue
-        for r in rows:
+        # 列表行只有摘要，取 detail 补全系统提示词 / 成员快照等完整配置；
+        # 摘要行直接落库会覆盖已有的完整配置（打开就是一片空白），宁可不写
+        items = [r for r in rows if r.get("id")]
+        details: list = [None] * len(items)
+        if items:
+            sem = asyncio.Semaphore(6)
+
+            async def _fetch_detail(cid_key):
+                async with sem:
+                    try:
+                        return await cloud.orch_detail(mode, int(cid_key))
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("orch pull %s#%s detail failed: %s", mode, cid_key, e)
+                        return None
+
+            # 并发拉详情：逐条串行在云端条数多时总耗时轻松超过前端请求超时
+            details = list(await asyncio.gather(
+                *(_fetch_detail(r.get("id")) for r in items)))
+        for r, detail in zip(items, details):
             cid = r.get("id")
-            if not cid:
-                continue
             name = r.get("name") or f"云端{mode}#{cid}"
-            # 列表行只有摘要，取 detail 补全系统提示词 / 成员快照等完整配置；
-            # 摘要行直接落库会覆盖已有的完整配置（打开就是一片空白），宁可不写
-            try:
-                detail = await cloud.orch_detail(mode, int(cid))
-            except Exception as e:  # noqa: BLE001
-                log.warning("orch pull %s#%s detail failed: %s", mode, cid, e)
-                detail = None
             existing = db.query_one(
                 "SELECT id, config_json FROM orch_configs WHERE cloud_id=? AND mode=? "
                 "ORDER BY id LIMIT 1", (cid, mode))

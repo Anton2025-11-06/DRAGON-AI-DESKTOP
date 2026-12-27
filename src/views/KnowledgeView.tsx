@@ -57,15 +57,23 @@ export default function KnowledgeView() {
 
   const [docs, setDocs] = useState<any[]>([]);
   const [docTotal, setDocTotal] = useState(0);
-  const [docPage, setDocPage] = useState(1);
+  const [docHasMore, setDocHasMore] = useState(false);
   const [docKeyword, setDocKeyword] = useState('');
   const [docName, setDocName] = useState('');
   const [docLoading, setDocLoading] = useState(false);
+  const [docMore, setDocMore] = useState(false);
   const [docError, setDocError] = useState('');
   const [kbLoading, setKbLoading] = useState(false);
-  // 强制重拉信号：页码和关键词都没变时，光 set 同样的值 React 会跳过，必须靠它触发 effect
+  // 强制重拉信号：切库/关键词/刷新都可能同值，光 set 同样的值 React 会跳过，必须靠它触发 effect
   const [docTick, setDocTick] = useState(0);
   const pollRef = useRef(0);
+  const pollRunRef = useRef(false);
+  const docScrollRef = useRef<HTMLDivElement>(null);
+  // 懒加载游标与竞态守卫用 ref：滚动/轮询回调里要读到最新值，不能是旧渲染的快照
+  const docsRef = useRef<any[]>([]);
+  const docSeq = useRef(0);
+  const nextPageRef = useRef(2);
+  const moreBusyRef = useRef(false);
   // 文档预览：复用产物预览（ArtifactPreview）。云端原件在 OSS，先由 sidecar 缓存到
   // 本地工作区 workspace/cloud-kb 再走 /workspace/file|raw，渲染与深度探索产物一致。
   const [pv, setPv] = useState<{
@@ -97,45 +105,153 @@ export default function KnowledgeView() {
     if (selectedKb) setDocTick((n) => n + 1);
   };
 
-  const loadDocs = async (silent = false): Promise<any | null> => {
-    if (!selectedKb) { setDocs([]); setDocTotal(0); setDocError(''); return null; }
-    if (!silent) setDocLoading(true);
+  const applyDocs = (list: any[]) => {
+    docsRef.current = list;
+    setDocs(list);
+  };
+
+  /** 静默刷新已加载的文档（最多前 5 页/100 条）：只更新解析状态与总数，不打断滚动位置 */
+  const refreshLoadedDocs = async (kb: number, name: string, seq: number): Promise<boolean | null> => {
+    const pages = Math.max(1, Math.min(5, nextPageRef.current - 1));
+    const fresh: any[] = [];
+    let total = 0;
+    let running = false;
+    for (let p = 1; p <= pages; p += 1) {
+      const res = await api.cloudDocs(kb, p, DOC_PAGE_SIZE, name);
+      if (seq !== docSeq.current) return null;
+      fresh.push(...(res.items || []));
+      total = Number(res.total || 0);
+      running = !!res.running;
+    }
+    const freshIds = new Set(fresh.map((d) => d.id));
+    // 超过 100 条的已加载尾部保持原样，只替换被刷新到的前缀
+    const tail = docsRef.current.slice(pages * DOC_PAGE_SIZE).filter((d) => !freshIds.has(d.id));
+    applyDocs([...fresh, ...tail]);
+    setDocTotal(total);
+    setDocError('');
+    return running;
+  };
+
+  /** 有文档在解析时每 5s 静默刷新已加载范围，解析完成后徽章自动更新 */
+  const ensurePolling = () => {
+    if (pollRunRef.current) return;
+    const kb = selectedKb;
+    const name = docName;
+    const seq = docSeq.current;
+    if (!kb) return;
+    pollRunRef.current = true;
+    const tick = async () => {
+      if (seq !== docSeq.current) { pollRunRef.current = false; return; }
+      try {
+        const running = await refreshLoadedDocs(kb, name, seq);
+        if (seq !== docSeq.current || running === null) { pollRunRef.current = false; return; }
+        if (!running) { pollRunRef.current = false; return; }
+        pollRef.current = window.setTimeout(() => { void tick(); }, DOC_POLL_MS);
+      } catch {
+        pollRunRef.current = false;
+      }
+    };
+    pollRef.current = window.setTimeout(() => { void tick(); }, DOC_POLL_MS);
+  };
+
+  /**
+   * 懒加载：每次下滑到列表底部自动追加下一页（DOC_PAGE_SIZE 条）。
+   * 切库 / 搜索（docName 变化）/ 上传 / 刷新都由这个 effect 重置到第 1 页；
+   * 搜索词 docName 原样交给云端接口，按标题/原始文件名检索本库全部文档，不是过滤已加载列表。
+   */
+  useEffect(() => {
+    let dead = false;
+    moreBusyRef.current = false;
+    pollRunRef.current = false;
+    if (pollRef.current) window.clearTimeout(pollRef.current);
+    const seq = ++docSeq.current;
+    if (!selectedKb) {
+      applyDocs([]); setDocTotal(0); setDocHasMore(false);
+      setDocError(''); setDocLoading(false); setDocMore(false);
+      return undefined;
+    }
+    nextPageRef.current = 2;
+    setDocError('');
+    setDocHasMore(false);
+    setDocMore(false);
+    applyDocs([]);
+    setDocTotal(0);
+    setDocLoading(true);
+    void (async () => {
+      try {
+        const res = await api.cloudDocs(selectedKb, 1, DOC_PAGE_SIZE, docName);
+        if (dead || seq !== docSeq.current) return;
+        const incoming: any[] = res.items || [];
+        const total = Number(res.total || 0);
+        applyDocs(incoming);
+        setDocTotal(total);
+        setDocHasMore(incoming.length > 0 && incoming.length < total);
+        setDocError('');
+        if (res.running) ensurePolling();
+      } catch (e: any) {
+        if (dead || seq !== docSeq.current) return;
+        const msg = String(e?.message || e) || '读取文档列表失败';
+        setDocError(msg);
+        notify(`读取库内文档失败：${msg}`);
+      } finally {
+        if (!dead && seq === docSeq.current) setDocLoading(false);
+      }
+    })();
+    return () => {
+      dead = true;
+      if (pollRef.current) window.clearTimeout(pollRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedKb, docName, docTick]);
+
+  /** 追加下一页：按 nextPageRef 游标拉取，id 去重合并 */
+  const loadMoreDocs = async () => {
+    if (!selectedKb || docLoading || docMore || moreBusyRef.current || !docHasMore) return;
+    moreBusyRef.current = true;
+    setDocMore(true);
+    const seq = docSeq.current;
+    const page = nextPageRef.current;
     try {
-      const res = await api.cloudDocs(selectedKb, docPage, DOC_PAGE_SIZE, docName);
-      setDocs(res.items || []);
-      setDocTotal(res.total || 0);
+      const res = await api.cloudDocs(selectedKb, page, DOC_PAGE_SIZE, docName);
+      if (seq !== docSeq.current) return;
+      const incoming: any[] = res.items || [];
+      const total = Number(res.total || 0);
+      const seen = new Set(docsRef.current.map((d) => d.id));
+      const merged = [...docsRef.current, ...incoming.filter((d) => !seen.has(d.id))];
+      applyDocs(merged);
+      nextPageRef.current = page + 1;
+      setDocTotal(total);
+      // 下一页为空（云端条数在翻页间隙变少）就停住，避免滚到底反复打接口
+      setDocHasMore(incoming.length > 0 && merged.length < total);
       setDocError('');
-      return res;
+      if (res.running) ensurePolling();
     } catch (e: any) {
-      const msg = String(e?.message || e) || '读取文档列表失败';
-      setDocError(msg);
-      if (!silent) notify(`读取库内文档失败：${msg}`);
-      return null;
+      if (seq === docSeq.current) notify(`加载更多文档失败：${e?.message || e}`);
     } finally {
-      if (!silent) setDocLoading(false);
+      if (seq === docSeq.current) {
+        moreBusyRef.current = false;
+        setDocMore(false);
+      }
     }
   };
 
+  // 首屏不足一屏时自动续载下一页，否则用户根本滑不到底部去触发 onScroll
   useEffect(() => {
-    let dead = false;
-    const tick = async (first: boolean) => {
-      const res = await loadDocs(!first);
-      if (dead || !res?.running) return;
-      pollRef.current = window.setTimeout(() => { void tick(false); }, DOC_POLL_MS);
-    };
-    void tick(true);
-    return () => { dead = true; if (pollRef.current) window.clearTimeout(pollRef.current); };
+    const el = docScrollRef.current;
+    if (!el || !selectedKb || docLoading || docMore || !docHasMore) return;
+    if (el.scrollHeight <= el.clientHeight + 120) void loadMoreDocs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedKb, docPage, docName, docTick]);
+  }, [docs, docHasMore, docLoading, docMore, selectedKb]);
 
   const pickKb = (id: number) => {
     if (id === selectedKb) return;
     setSelectedKb(id);
-    setDocPage(1);
     setDocKeyword('');
     setDocName('');
-    setDocs([]);
+    applyDocs([]);
     setDocTotal(0);
+    setDocHasMore(false);
+    setDocMore(false);
     setDocError('');
   };
 
@@ -207,8 +323,9 @@ export default function KnowledgeView() {
     try {
       await api.uploadKnowledgeFile(selectedKb, file);
       notify(`已把「${file.name}」上传到云端知识库，正在解析`);
-      if (docPage !== 1 || docName) { setDocPage(1); setDocName(''); setDocKeyword(''); }
-      else void loadDocs(true);
+      // 清掉搜索词并回到第 1 页重新加载，新上传的文档就能看到
+      if (docName) { setDocName(''); setDocKeyword(''); }
+      setDocTick((n) => n + 1);
     } catch (e: any) { notify(`上传失败：${e.message}`); }
     finally {
       setUploading(false);
@@ -230,9 +347,8 @@ export default function KnowledgeView() {
 
   const filtered = items.filter((k) =>
     (k.name || k.kbName || '').toLowerCase().includes(keyword.toLowerCase()));
-  const pages = Math.max(1, Math.ceil(docTotal / DOC_PAGE_SIZE));
-  // 搜索框回车 / 刷新按钮：回到第 1 页按当前关键词重拉；docTick 保证「页码和关键词没变」时也真的发请求
-  const submitDocSearch = () => { setDocPage(1); setDocName(docKeyword.trim()); setDocTick((n) => n + 1); };
+  // 搜索框回车 / 刷新按钮：按当前关键词从第 1 页重拉；关键词交给云端做本库全量检索，不只搜已加载列表
+  const submitDocSearch = () => { setDocName(docKeyword.trim()); setDocTick((n) => n + 1); };
   const selected = items.find((k) => (k.id || k.kbId) === selectedKb);
 
   return (
@@ -291,9 +407,10 @@ export default function KnowledgeView() {
             <strong><span className="mgr-icon green"><FileText size={14} /></span>
               {selected ? `${selected.name || selected.kbName} · 文档 (${docTotal})` : '库内文档'}</strong>
             <div className="row" style={{ gap: 8 }}>
-              <div className="row" style={{ width: 200 }}>
+              <div className="row" style={{ width: 220 }}>
                 <Search size={13} className="faint" />
-                <input className="input" placeholder="按文档名搜索，回车提交" value={docKeyword}
+                <input className="input" placeholder="搜索全库文档名，回车检索" value={docKeyword}
+                  title="按文档名/原始文件名检索该知识库内全部文档（不止已加载列表），回车提交"
                   onChange={(e) => setDocKeyword(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter') submitDocSearch(); }} />
               </div>
@@ -310,9 +427,14 @@ export default function KnowledgeView() {
             </div>
           </div>
           <div className="small faint kb-legend">
-            解析 = 文档内容提取与分块；向量 = 语义检索索引（未构建时语义检索可能召回不到）。
+            解析 = 文档内容提取与分块；向量 = 语义检索索引（未构建时语义检索可能召回不到）。搜索按文档名/原始文件名检索本库全部文档。
           </div>
-          <div className="panel-scroll">
+          <div className="panel-scroll" ref={docScrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              // 距底部不足 120px 就预取下一页，滚到底前新一批已经在路上
+              if (el.scrollHeight - el.scrollTop - el.clientHeight <= 120) void loadMoreDocs();
+            }}>
             {!selectedKb && <div className="small muted" style={{ textAlign: 'center', padding: 18 }}>
               <div style={{ opacity: .55, marginBottom: 4 }}><BookOpen size={22} /></div>
               先在左侧选择一个知识库，这里列它的文档
@@ -362,18 +484,19 @@ export default function KnowledgeView() {
                 </div>
               );
             })}
-          </div>
-          {docTotal > DOC_PAGE_SIZE && (
-            <div className="row-between mt12" style={{ flex: 'none' }}>
-              <span className="small faint">第 {docPage} / {pages} 页</span>
-              <div className="row" style={{ gap: 8 }}>
-                <button className="btn sm" disabled={docPage <= 1 || docLoading}
-                  onClick={() => setDocPage(docPage - 1)}>上一页</button>
-                <button className="btn sm" disabled={docPage >= pages || docLoading}
-                  onClick={() => setDocPage(docPage + 1)}>下一页</button>
+            {selectedKb && docs.length > 0 && (
+              <div className="col" style={{ alignItems: 'center', gap: 6, padding: '10px 0' }}>
+                <span className="small faint">
+                  {docMore ? <><Loader2 size={12} className="spin" /> 正在加载更多…</>
+                    : docHasMore ? `已加载 ${docs.length} / ${docTotal} 条，下滑到底部自动加载更多`
+                    : `已加载全部 ${docTotal} 条`}
+                </span>
+                {docHasMore && !docMore && (
+                  <button className="btn sm ghost" onClick={() => void loadMoreDocs()}>加载更多</button>
+                )}
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
     </div>

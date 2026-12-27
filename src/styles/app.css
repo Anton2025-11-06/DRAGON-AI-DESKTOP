@@ -1309,7 +1309,6 @@ body.light .badge.wait { background: rgba(217, 144, 0, .12); color: #a66a00; }
 
 /* ---- 连接器列表（列表行改版，样式定义见文件末尾 list-row 段） ---- */
 .conn-grid { grid-template-columns: minmax(0, 1fr) 340px; }
-.catalog-row { margin-bottom: 10px; flex-wrap: wrap; }
 .conn-cards { display: flex; flex-direction: column; gap: 6px; }
 .prov-ic { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px;
   border-radius: 5px; font-size: 11px; font-weight: 700; color: #fff; margin-right: 6px; vertical-align: -4px;

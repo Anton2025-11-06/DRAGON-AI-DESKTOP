@@ -715,7 +715,8 @@ function ModelPicker({ value, options, onChange }: {
 
 export default function ChatView() {
   const {
-    messages, stream, chips, setChips, removeChipFromDraft, sendMessage, stopTurn, queue,
+    messages, messagesLoading, stream, chips, setChips, removeChipFromDraft, sendMessage,
+    stopTurn, queue,
     approvals, decideApproval, notify, notifyAction, permissionMode, setPermissionMode,
     mode, setMode, activeModelId, setActiveModel, askConfirm,
     activeSessionId, drafts, setDraft, composerHeight, setComposerHeight,
@@ -1100,6 +1101,8 @@ export default function ChatView() {
   useEffect(() => { setSummonOpen(false); }, [mode]);
 
   const isEmpty = messages.length === 0 && !streaming;
+  // 切换会话时历史还在加载：先显示加载占位，不把空列表当空态推出品牌引导页
+  const loadingHistory = messagesLoading && messages.length === 0 && !streaming;
   const lastAssistant = [...messages].reverse().find((m) => m.role === 'ASSISTANT');
   const showFollowups = !streaming && !!lastAssistant
     && lastAssistant.status === 'COMPLETED' && messages.length > 0;
@@ -1272,7 +1275,15 @@ export default function ChatView() {
   return (
     <div className={`chat-wrap ${workbenchOpen ? 'has-workbench' : ''} ${workbenchOpen && artifactPanelFullscreen ? 'workbench-full' : ''}`}>
       <div className="chat-main">
-      {isEmpty ? (
+      {loadingHistory ? (
+        <div className="chat-scroll">
+          <div className="chat-inner">
+            <div className="small faint" style={{ padding: '48px 0', textAlign: 'center' }}>
+              正在加载会话…
+            </div>
+          </div>
+        </div>
+      ) : isEmpty ? (
         <div className="chat-scroll empty-scroll">
           <div className="empty-stage">
             {hero}

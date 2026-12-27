@@ -104,6 +104,26 @@ def sync_next_run(task_id: int) -> Optional[str]:
     return nr
 
 
+def _recover_stale_runs() -> None:
+    """应用上次退出时遗留的 RUNNING 运行记录：执行协程已不在，统一落定为中止。"""
+    ts = db.now()
+    for run in db.query("SELECT * FROM task_runs WHERE status='RUNNING'"):
+        turn_id = run.get("turn_id") or None
+        turn = db.turn_row(turn_id) if turn_id else None
+        if turn and turn.get("status") in db.TERMINAL_STATUSES:
+            # 轮次已终态但运行记录没来得及收尾：按轮次终态补齐
+            db.execute("UPDATE task_runs SET status=?, error=COALESCE(error, ?), finished_at=? "
+                       "WHERE id=?", (turn["status"], turn.get("error"), ts, run["id"]))
+            continue
+        if turn:
+            db.execute(
+                "UPDATE messages SET status=?, error=? WHERE turn_id=? AND role='ASSISTANT'",
+                (db.TURN_INTERRUPTED, "应用退出，本次执行已中止", turn_id))
+        db.execute("UPDATE task_runs SET status=?, error=COALESCE(error, ?), finished_at=? "
+                   "WHERE id=?",
+                   (db.TURN_INTERRUPTED, "应用退出，本次执行已中止", ts, run["id"]))
+
+
 async def execute_task(task: dict) -> None:
     started = db.now()
     # 「立即执行」与 cron 触发共用这条路径：上次运行时间在这里统一写，
@@ -111,6 +131,7 @@ async def execute_task(task: dict) -> None:
     db.execute("UPDATE tasks SET last_run_at=? WHERE id=?", (started, task["id"]))
     run_id = db.execute("INSERT INTO task_runs(task_id,status,started_at) VALUES(?,?,?)",
                         (task["id"], "RUNNING", started))
+    turn_id: Optional[str] = None
     try:
         sess = db.create_session(title=f"定时任务：{task['name']}", mode="local")
         turn = db.create_turn(
@@ -119,22 +140,31 @@ async def execute_task(task: dict) -> None:
             orch_mode=task.get("orch_mode") or "single",
             orch_config_id=int(task.get("orch_config_id") or 0),
         )
+        turn_id = turn["turnId"]
+        # 轮次一创建就回写 turn_id：运行中也能停止、查看执行明细
+        db.execute("UPDATE task_runs SET turn_id=? WHERE id=?", (turn_id, run_id))
         # create_turn 把完整轮次快照（modelId/mounts/orchMode/orchConfigId/attachments）
         # 存进 USER 行的 mounts 字段；直接复用它，与 /chat 的 payload 同口径
         row = db.query_one("SELECT mounts FROM messages WHERE turn_id=? AND role='USER'",
-                           (turn["turnId"],)) or {}
+                           (turn_id,)) or {}
         payload = db.jload(row.get("mounts"), {}) or {}
         payload.update({"message": task["prompt"], "attachments": []})
-        await run_turn_async(turn["turnId"], sess["id"], payload)
-        assistant = db.turn_row(turn["turnId"])
+        await run_turn_async(turn_id, sess["id"], payload)
+        assistant = db.turn_row(turn_id)
         status = assistant["status"] if assistant else db.TURN_FAILED
         err = assistant["error"] if assistant else "轮次未创建"
-        db.execute("UPDATE task_runs SET status=?, turn_id=?, error=?, finished_at=? WHERE id=?",
-                   (status, turn["turnId"], err, db.now(), run_id))
+        db.execute("UPDATE task_runs SET status=?, error=?, finished_at=? WHERE id=?",
+                   (status, err, db.now(), run_id))
     except Exception as e:  # noqa: BLE001
         log.exception("scheduled task %s failed", task["id"])
-        db.execute("UPDATE task_runs SET status='FAILED', error=?, finished_at=? WHERE id=?",
-                   (str(e), db.now(), run_id))
+        if turn_id:
+            # 异常路径没走完轮次收尾时，把仍挂在运行态的轮次一并落定，避免界面一直转圈
+            db.execute("UPDATE messages SET status=?, error=? WHERE turn_id=? AND role='ASSISTANT' "
+                       "AND status IN (?,?)",
+                       (db.TURN_FAILED, str(e), turn_id, db.TURN_RUNNING, db.TURN_INTERRUPTING))
+        db.execute("UPDATE task_runs SET status='FAILED', turn_id=COALESCE(turn_id, ?), error=?, "
+                   "finished_at=? WHERE id=?",
+                   (turn_id, str(e), db.now(), run_id))
     finally:
         sync_next_run(task["id"])
 
@@ -145,6 +175,8 @@ class Scheduler:
 
     def start(self) -> None:
         if self._task is None or self._task.done():
+            # 先清理上次进程遗留的「运行中」记录，否则界面会永远显示一个打不死的运行中任务
+            _recover_stale_runs()
             for row in db.query("SELECT id FROM tasks WHERE enabled=1 AND next_run_at IS NULL"):
                 sync_next_run(row["id"])
             self._task = asyncio.create_task(self._loop())
@@ -164,6 +196,11 @@ class Scheduler:
                     nr = _fmt(next_run(t["cron"]))
                     db.execute("UPDATE tasks SET next_run_at=?, last_run_at=? WHERE id=?",
                                (nr, now, t["id"]))
+                    # 上一次执行还没结束（或被手动停在中途）：跳过本刻度，避免同一任务并发跑两轮
+                    if db.query_one("SELECT id FROM task_runs WHERE task_id=? AND status='RUNNING'",
+                                    (t["id"],)):
+                        log.warning("task %s still running, skip this tick", t["id"])
+                        continue
                     asyncio.create_task(execute_task(t))
             except asyncio.CancelledError:
                 raise

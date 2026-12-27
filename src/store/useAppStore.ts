@@ -69,6 +69,8 @@ interface AppState {
   sessions: Session[];
   activeSessionId: number | null;
   messages: HarnessMessage[];
+  /** 切换会话时历史消息还在加载：渲染「正在加载会话」占位，不把上一会话残留或空态当结果 */
+  messagesLoading: boolean;
   stream: StreamState;
   /** 右侧产物工作台：打开的标签（对齐 WorkBuddy 多标签，上限 10） */
   artifactTabs: ArtifactTab[];
@@ -162,6 +164,19 @@ const EMPTY_STREAM: StreamState = {
 let queueES: EventSource | null = null;
 let subscribedTurnId: string | null = null;
 let pendingTurnId: string | null = null;
+/** 当前轮次 SSE 的关闭函数：切会话/切模式时必须关掉，否则每切一次泄漏一条长连接，
+ *  浏览器同源 6 条连接很快被占满，所有 fetch 请求排队到 30s 超时 */
+let activeStreamClose: (() => void) | null = null;
+/** 打开的会话序号：切会话后旧的 sessionMessages 响应晚到，用它丢弃避免串内容 */
+let openSeq = 0;
+
+function stopActiveStream(): void {
+  const close = activeStreamClose;
+  activeStreamClose = null;
+  if (close) {
+    try { close(); } catch { /* ignore */ }
+  }
+}
 
 /** watchRuntime 只允许放行一次 init：主进程既会推事件也可能被主动拉取 */
 let runtimeBooted = false;
@@ -556,14 +571,17 @@ function startTurn(
   const sid = state.activeSessionId ?? 0;
   const mode: Mode = snap.mode === 'cloud' ? 'cloud' : 'local';
   const item = snap.items.find((i) => i.turnId === turnId);
-  const optimistic: HarnessMessage = {
+  // 历史消息里已经带了这条用户消息（重开会话/队列快照晚到）就不要再补一条，
+  // 否则同一条用户消息会出现两次
+  const hasUser = state.messages.some((m) => m.role === 'USER' && m.turnId === turnId);
+  const optimistic: HarnessMessage | null = hasUser ? null : {
     id: -Date.now(), sessionId: sid, turnId, role: 'USER',
     content: item?.message || '', toolCalls: [], status: 'COMPLETED',
     attachments: item?.attachments || [],
   };
   // 新一轮开始：上一轮手动关闭的产物允许重新自动打开
   closedAutoPaths = new Set();
-  set({ messages: [...state.messages, optimistic],
+  set({ messages: optimistic ? [...state.messages, optimistic] : state.messages,
         stream: { ...EMPTY_STREAM, turnId, running: true } });
   streamTurn(turnId, mode, sid, item?.message || '',
     { modelId: item?.modelId }, set, get,
@@ -599,6 +617,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   sessions: [],
   activeSessionId: null,
   messages: [],
+  messagesLoading: false,
   stream: EMPTY_STREAM,
   artifactTabs: [],
   activeArtifactPath: null,
@@ -730,9 +749,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setMode: async (mode) => {
     const prev = get().mode;
+    openSeq += 1;
     get().detachQueue();
     const modelId = get().modelIds[mode] ?? null;
-    set({ mode, activeSessionId: null, messages: [], stream: EMPTY_STREAM, chips: [],
+    set({ mode, activeSessionId: null, messages: [], messagesLoading: false,
+          stream: EMPTY_STREAM, chips: [],
           artifactTabs: [], activeArtifactPath: null, artifactPanelFullscreen: false,
           artifactPanelCollapsed: false, activeModelId: modelId });
     closedAutoPaths = new Set(); autoNotifiedTurn = '';
@@ -793,24 +814,48 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openSession: async (id) => {
+    const seq = ++openSeq;
     closedAutoPaths = new Set(); autoNotifiedTurn = '';
-    set({ activeSessionId: id, view: 'chat', stream: EMPTY_STREAM,
+    // 先关掉上一个会话的轮次流与队列流：旧流再往全局 stream/messages 写就会出现
+    // A 会话的内容错位到 B 会话里
+    get().detachQueue();
+    set({ activeSessionId: id, view: 'chat', messages: [], messagesLoading: true,
+          stream: EMPTY_STREAM,
           artifactTabs: [], activeArtifactPath: null, artifactPanelFullscreen: false,
           artifactPanelCollapsed: false });
     get().attachQueue(id);
     try {
-      const messages = await api.sessionMessages(id, get().mode);
-      set({ messages: normalizeMessages(messages || []) });
+      const rows = await api.sessionMessages(id, get().mode);
+      // 加载期间用户又切了会话/新建/删除：这份响应已过期，丢弃
+      if (seq !== openSeq || get().activeSessionId !== id) return;
+      // 运行中的空 ASSISTANT 占位行没有可展示内容，实时气泡会接管，不留在历史里
+      const history = normalizeMessages(rows || []).filter((m) => !(
+        m.role === 'ASSISTANT' && !m.content
+        && !(m.segments && m.segments.length)
+        && (m.status === 'RUNNING' || m.status === 'INTERRUPTING')));
+      // 加载期间进行中的轮次可能已通过队列快照插入乐观 USER 消息：
+      // 历史里已有同 turnId 的行就去重，没有则保留拼在末尾
+      const histTurns = new Set(history
+        .filter((m) => m.role === 'USER' && m.turnId).map((m) => m.turnId as string));
+      const keep = get().messages.filter((m) => m.role === 'USER' && m.id < 0
+        && !!m.turnId && !histTurns.has(m.turnId));
+      set({ messages: [...history, ...keep], messagesLoading: false });
     } catch (e: any) {
+      if (seq !== openSeq || get().activeSessionId !== id) return;
+      set({ messagesLoading: false });
       get().notify(`消息加载失败：${e.message}`);
     }
   },
 
   newSession: async () => {
+    const seq = ++openSeq;
     try {
       const s = await api.sessionCreate('新会话', get().mode);
+      if (seq !== openSeq) return;
       closedAutoPaths = new Set(); autoNotifiedTurn = '';
-      set({ activeSessionId: s.id, messages: [], stream: EMPTY_STREAM, view: 'chat',
+      get().detachQueue();
+      set({ activeSessionId: s.id, messages: [], messagesLoading: false,
+            stream: EMPTY_STREAM, view: 'chat',
             chips: [], artifactTabs: [], activeArtifactPath: null,
             artifactPanelFullscreen: false, artifactPanelCollapsed: false });
       get().attachQueue(s.id);
@@ -823,8 +868,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteSession: async (id) => {
     await api.sessionDelete(id, get().mode);
     if (get().activeSessionId === id) {
+      openSeq += 1;
       get().detachQueue();
-      set({ activeSessionId: null, messages: [], artifactTabs: [],
+      set({ activeSessionId: null, messages: [], messagesLoading: false,
+            stream: EMPTY_STREAM, artifactTabs: [],
             activeArtifactPath: null, artifactPanelFullscreen: false,
             artifactPanelCollapsed: false });
     }
@@ -981,6 +1028,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   detachQueue: () => {
     if (queueES) { queueES.close(); queueES = null; }
+    stopActiveStream();
     subscribedTurnId = null;
     pendingTurnId = null;
     set({ queue: [], activeTurnId: null, queueRunning: false,
@@ -992,6 +1040,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const es = new EventSource(queueSubscribeUrl(sessionId));
     queueES = es;
     es.onmessage = (ev) => {
+      // 已切走/已被新连接替换：旧连接迟到的帧不能写进当前会话
+      if (queueES !== es || get().activeSessionId !== sessionId) return;
       try {
         const f: HarnessFrame = JSON.parse(ev.data);
         if (f.type === 'queue.changed') {
@@ -1171,6 +1221,8 @@ async function streamTurn(
   get: () => AppState,
   mounts: Mounts, attachments: any[],
 ) {
+  // 同一时刻只保留一条轮次订阅连接：旧轮次（若还在）先关掉，避免连接泄漏
+  stopActiveStream();
   set({ stream: { ...EMPTY_STREAM, turnId, running: true } });
   const url = subscribeUrl(turnId, mode);
   const es = new EventSource(url);
@@ -1206,11 +1258,31 @@ async function streamTurn(
     }
   }, 30000);
 
+  // 切会话/切模式/切新轮次时同步关掉：只收连接和定时器，不落库、不改 messages/stream
+  const closeSilently = () => {
+    if (finished) return;
+    finished = true;
+    window.clearInterval(idleTimer);
+    es.close();
+    if (activeStreamClose === closeSilently) activeStreamClose = null;
+  };
+  activeStreamClose = closeSilently;
+
   const finish = async (status: string, error?: string) => {
     if (finished) return;
     finished = true;
     window.clearInterval(idleTimer);
     es.close();
+    if (activeStreamClose === closeSilently) activeStreamClose = null;
+    const sameSession = get().activeSessionId === sessionId && get().mode === mode;
+    if (!sameSession) {
+      // 已经切走别的会话/模式：收口结果不能写进当前会话；云端模式仍要上报终态
+      // 让队列继续出队（本地模式由 TurnRunner 自动上报）
+      if (mode === 'cloud') {
+        try { await api.queueComplete(sessionId, turnId, status, false); } catch { /* ignore */ }
+      }
+      return;
+    }
     const st = get().stream;
     // 收口时把最后仍在进行的思考落定：历史行回放不会再收到终态帧替它收尾
     const segments = st.segments.map((s) => (s.kind === 'thinking' && s.active
@@ -1235,7 +1307,10 @@ async function streamTurn(
       segments,
       modelId: body.modelId, mounts,
     };
-    set({ messages: [...get().messages, msg], stream: EMPTY_STREAM });
+    // 同一 turnId 的占位/重复助手行先摘掉再落这条，避免消息重复
+    const others = get().messages.filter(
+      (m) => !(m.role === 'ASSISTANT' && m.turnId === turnId));
+    set({ messages: [...others, msg], stream: EMPTY_STREAM });
     // 轮次收口：还在生成中的标签摘掉实时徽标（文件内容由 /workspace/watch 自己停）
     const openTabs = get().artifactTabs;
     if (openTabs.some((t) => t.live)) {
@@ -1248,6 +1323,8 @@ async function streamTurn(
       try { await api.queueComplete(sessionId, turnId, status, waiting); } catch { /* ignore */ }
     }
     try { await get().refreshSessions(); } catch { /* ignore */ }
+    // await 期间用户可能又切了会话：不再续跑旧会话的待启动轮次
+    if (get().activeSessionId !== sessionId || get().mode !== mode) return;
     subscribedTurnId = null;
     const pending = pendingTurnId;
     pendingTurnId = null;
@@ -1262,12 +1339,16 @@ async function streamTurn(
   };
 
   es.onmessage = (ev) => {
+    if (finished) return;
     let f: HarnessFrame;
     try {
       f = JSON.parse(ev.data);
     } catch {
       return;
     }
+    // 已切走会话/已被新流替换：旧流迟到帧不能写进当前会话的 stream
+    const cur = get();
+    if (cur.activeSessionId !== sessionId || cur.stream.turnId !== turnId) return;
     lastFrameAt = Date.now();
     // 服务端空闲心跳：只用来重置 lastFrameAt、撤销超时提醒，不参与帧去重也不写进气泡
     if (f.type === 'turn.keepalive') {

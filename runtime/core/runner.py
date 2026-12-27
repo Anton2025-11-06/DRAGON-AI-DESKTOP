@@ -86,9 +86,14 @@ def _format_mcp_result(result: Any) -> str:
 
 
 class TraceCollector:
-    def __init__(self) -> None:
+    def __init__(self, turn_id: Optional[str] = None) -> None:
+        self.turn_id = turn_id
         self.seq = 0
         self.steps: list[dict] = []
+        # 已 INSERT 的步骤 seq：再次 sync 走 UPDATE，避免重复行
+        self._persisted: set[int] = set()
+        # 自上次落库后有改动的步骤 seq：只刷脏步骤，不再全量重写
+        self._dirty: set[int] = set()
         self.usage = {"inputTokens": 0, "outputTokens": 0, "modelCalls": 0,
                       "toolCalls": 0, "toolFailures": 0, "modelMs": 0, "toolMs": 0}
         self._started = time.time()
@@ -97,11 +102,56 @@ class TraceCollector:
         self.seq += 1
         step = {"seq": self.seq, "span_id": db.new_id(), **kwargs}
         self.steps.append(step)
+        # 步骤一产生就落库：运行中打开执行明细也能立刻看到
+        self._dirty.add(self.seq)
+        self.sync()
         return step
 
-    def persist(self, turn_id: str, status: str) -> dict:
+    def touch(self, step: Optional[dict]) -> None:
+        """标记步骤有改动，等下次 sync 只刷新它（add 新建的步骤已自动登记）。"""
+        if not step:
+            return
+        seq = step.get("seq")
+        if seq is not None:
+            self._dirty.add(int(seq))
+
+    def sync(self) -> None:
+        """增量落库：只写脏步骤（新步骤 INSERT、已落库步骤 UPDATE），整批一个事务。
+
+        旧实现每次 sync 都把全部步骤逐条 UPDATE+commit，长轮次下 O(N²) 次同步写
+        会把单线程事件循环拖到所有接口超时。
+        """
+        if not self.turn_id or not self._dirty:
+            return
+        inserts: list[dict] = []
+        updates: list[dict] = []
+        dirty_seqs: list[int] = []
         for st in self.steps:
-            db.insert_trace(turn_id, st)
+            seq = st.get("seq")
+            if seq is None:
+                continue
+            seq = int(seq)
+            if seq not in self._dirty:
+                continue
+            dirty_seqs.append(seq)
+            if seq in self._persisted:
+                updates.append(st)
+            else:
+                inserts.append(st)
+        if not inserts and not updates:
+            self._dirty.difference_update(dirty_seqs)
+            return
+        db.sync_trace_steps(self.turn_id, inserts, updates)
+        for st in inserts:
+            seq = st.get("seq")
+            if seq is not None:
+                self._persisted.add(int(seq))
+        self._dirty.difference_update(dirty_seqs)
+
+    def persist(self, turn_id: str, status: str) -> dict:
+        # 终态收尾：同一 turn_id 下 sync 只补齐/更新，不会重复插入
+        self.turn_id = turn_id
+        self.sync()
         self.usage["durationMs"] = int((time.time() - self._started) * 1000)
         self.usage["status"] = status
         return self.usage
@@ -117,7 +167,8 @@ class TurnRunner:
         self.artifacts: list[dict] = []
         self.links: list[dict] = []
         self.model_name: Optional[str] = None
-        self.collector = TraceCollector()
+        self.collector = TraceCollector(turn_id)
+        self._trace_sync_at = 0.0
         # 帧里的 agent/agentLabel：单智能体固定 deep_explore，编排流水线由 ReplyStart 覆盖
         self.agent_key = AGENT_NAME
         self.agent_label = AGENT_DISPLAY.get(AGENT_NAME, AGENT_NAME)
@@ -137,6 +188,14 @@ class TurnRunner:
 
     async def _on_approval(self, req: dict) -> None:
         await events.publish(self.turn_id, "permission.request", req)
+
+    def _sync_trace(self, throttle: bool = False) -> None:
+        """运行中增量持久化 trace 步骤；流式增量（思考）按 1s 节流，别把 SQLite 写爆。"""
+        now = time.time()
+        if throttle and now - self._trace_sync_at < 1.0:
+            return
+        self._trace_sync_at = now
+        self.collector.sync()
 
     def _memory_snapshot(self) -> dict[str, float]:
         """Memory/ 下每个 md 的 mtime：轮末对比，告诉链路这轮记了什么。"""
@@ -507,6 +566,8 @@ class TurnRunner:
                     thinking_steps[key] = step
                 else:
                     step["thinking"] = str(step.get("thinking") or "") + (evt.delta or "")
+                    self.collector.touch(step)
+                self._sync_trace(throttle=True)
             elif isinstance(evt, ToolCallStartEvent):
                 calls[evt.tool_call_id] = [evt.tool_call_name, []]
                 # present_output / present_link 是声明性调用，不执行任何东西、前端时间线
@@ -559,6 +620,8 @@ class TurnRunner:
                 if step is not None:
                     step["arguments"] = arguments[:RESULT_TEXT_MAX]
                     step["tool_label"] = (purpose or name)[:120]
+                    self.collector.touch(step)
+                    self._sync_trace()
                 payload = dict(trace)
                 await events.publish(self.turn_id, events.EVT_TOOL_COMPLETED, payload)
                 self.collector.usage["toolCalls"] += 1
@@ -598,6 +661,8 @@ class TurnRunner:
                                           agent=agent_key, agent_label=agent_label)
                 step["_t0"] = time.time()
                 step["iteration"] = self.collector.usage["modelCalls"] + 1
+                self.collector.touch(step)
+                self._sync_trace()
                 self.model_spans[evt.reply_id] = step
             elif isinstance(evt, ModelCallEndEvent):
                 self.collector.usage["inputTokens"] += int(evt.input_tokens or 0)
@@ -611,6 +676,8 @@ class TurnRunner:
                 step["duration_ms"] = ms
                 step["finished_at"] = db.now()
                 step["model_name"] = getattr(evt, "model_name", None) or step.get("model_name")
+                self.collector.touch(step)
+                self._sync_trace()
                 end_key, end_label = _agent_of(evt.reply_id)
                 await events.publish(self.turn_id, events.EVT_MODEL_COMPLETED, {
                     "spanId": step.get("span_id"), "replyId": evt.reply_id,
@@ -654,6 +721,8 @@ class TurnRunner:
                     step["finished_at"] = db.now()
                     if failed:
                         step["error"] = full_text[:ERROR_MAX]
+                    self.collector.touch(step)
+                    self._sync_trace()
                 self.tool_started_at.pop(evt.tool_call_id, None)
                 meta = getattr(evt, "metadata", None) or {}
                 hits = meta.get("results") if isinstance(meta, dict) else None
@@ -721,7 +790,9 @@ class TurnRunner:
         watcher: Optional[WorkspaceArtifactWatcher] = None
 
         try:
-            watcher = WorkspaceArtifactWatcher(self.workspace.workdir)
+            # 构造时要拷一遍工作区基线（扫盘）：丢到线程池，别卡住事件循环
+            watcher = await asyncio.to_thread(WorkspaceArtifactWatcher,
+                                              self.workspace.workdir)
             watcher.start(self._register_live_artifacts)
             payload = self.payload
             mounts = payload.get("mounts") or {}

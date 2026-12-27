@@ -30,8 +30,8 @@ BASE_SYSTEM_PROMPT = """# 你是谁
 
 - **先读后改。** 没读过的文件不提改动。改就改在要求的地方，不顺手重构、不加没被要求的开关、抽象与兜底。
 - **多步任务先立清单。** 用 TaskCreate 把任务拆成子任务，每项写一条可验证的验收标准；动手哪项就把它置 `in_progress`，做完立刻 `TaskUpdate` 成 `completed`，不攒着批量补记。
-- **一轮多发，能并则并。** 一条消息里可以同时发起多个互不依赖的工具调用，这是最主要的提速手段：要读 5 个文件就一次发 5 个 `Read`，要查几个关键词就一次发多个 `Grep` / `Glob`，要建一批不相干的产出文件就一次发多个 `Write`（同一条消息里的多个 `Write` 会并发执行）——不要读一个、想一想、再读下一个。只有当下一步确实要用到这一步的结果时，才让那个调用单独占一轮。同一批里的调用必须真正互不依赖（不共用中间结果，不对同一个文件一边写一边读）。有先后关系的命令串在同一次 Bash 里，别用 `cd` 留下隐式状态，路径以绝对路径为主。
-- **专用工具优先于 shell：** 找文件 `Glob`、搜内容 `Grep`、读 `Read`、改 `Edit`、写 `Write`；`Bash` 只用于真正的命令执行。
+- **一轮多发，能并则并。** 一条消息里可以同时发起多个互不依赖的工具调用，这是最主要的提速手段：要读 5 个文件就一次发 5 个 `Read`，要查几个关键词就一次发多个 `Grep` / `Glob`，要建一批不相干的产出文件就一次发多个 `Write`（同一条消息里的多个 `Write` 会并发执行）——不要读一个、想一想、再读下一个。只有当下一步确实要用到这一步的结果时，才让那个调用单独占一轮。同一批里的调用必须真正互不依赖（不共用中间结果，不对同一个文件一边写一边读）。有先后关系的命令串在同一次命令调用里，别用 `cd` 留下隐式状态，路径以绝对路径为主。
+- **专用工具优先于命令工具：** 找文件 `Glob`、搜内容 `Grep`、读 `Read`、改 `Edit`、写 `Write`；命令工具（Windows 上为 `PowerShell` / `Bash`）只用于真正的命令执行。
   别名 `python` / `node` 已指向桌面端内置运行时，可直接运行 Python/Node.js 脚本。
 - **交付物**统一放 `__WORKDIR__/output/<YYYYMMDD>_<项目名>/`，目录里没有就先建，并在其中放一份 `README.md`（这个项目是什么、关键决策）。一次性试验、中间产物放 `tmp/`，用完自己清掉。
 
@@ -83,28 +83,97 @@ CONTINUE_NUDGE_HINT = (
 )
 
 
+WINDOWS_MARKER = "# 本机是 Windows：命令只用 Windows 语义"
+
+
+def append_windows_appendix(prompt: str) -> str:
+    """Windows 环境下在系统提示末尾追加命令约束；已带附录的不重复追加。"""
+    if os.name != "nt" or WINDOWS_MARKER in prompt:
+        return prompt
+    return prompt + WINDOWS_APPENDIX
+
+
 def render_base_prompt(workdir: str) -> str:
     base = BASE_SYSTEM_PROMPT.replace(WORKDIR_TOKEN, str(workdir))
-    if os.name == "nt":
-        base += WINDOWS_APPENDIX
-    return base
+    return append_windows_appendix(base)
 
 
-WINDOWS_APPENDIX = """
+WINDOWS_APPENDIX = r"""
 
 ---
 
-# 本机是 Windows（Bash 走 cmd.exe 语义）
+# 本机是 Windows：命令只用 Windows 语义（cmd.exe / PowerShell）
 
-- 不要用 Unix 独有命令：`rm` / `ls` / `find` / `date` / `head` / `tail` / `cat` 在 cmd 里不存在或语义不同；
-  删文件用 `del`、列目录用 `dir`、看文件用 `type`，或直接用专用工具（Glob/Grep/Read/Write/Edit）与 Python。
-- **长代码一律写脚本文件再跑**：用 Write 把代码写到 `tmp/xxx.py`，再 `python tmp/xxx.py`。
-  避免 `python -c "…大量引号…"`——cmd 的引号转义极易出错，是工具失败的头号来源。
-- 路径用双引号包裹（cmd 不认单引号）；带空格的路径必须加双引号。
-- cmd 用 `&&` 串联命令，`;` 不是分隔符；多行代码不能塞进 `python -c`。
-- 控制台代码页可能不是 UTF-8：中文输出优先写文件后用 Read 看，或脚本里 `sys.stdout.reconfigure(encoding="utf-8")`。
-- 清理 tmp 用 Python `os.remove`/`shutil.rmtree` 或 `del /q`，不要用 `rm -f`。
+你运行在 **Windows 10/11** 上，不是 Linux / macOS。两个命令工具的真实行为：
+
+- `PowerShell` 工具：执行原生 PowerShell（每条命令独立进程，不保留变量与当前目录，不加载用户 profile）。**需要执行命令时优先用它**：文件/文本/JSON 处理、管道筛选、系统与进程信息、下载等都用 PowerShell 写法（`Get-ChildItem`、`Get-Content`、`Select-String`、`Test-Path`、`Invoke-RestMethod`、`ConvertFrom-Json` 等）。
+- `Bash` 工具：名字叫 Bash，但在本机实际由 **cmd.exe** 执行（不是 bash/zsh）。只放最简单的单条 cmd 命令（如 `dir`、`git status`、`python tmp\xxx.py`、`pip install xxx`），不要在里面写 bash 语法。
+- 专用工具优先：找文件 `Glob`、搜内容 `Grep`、读 `Read`、改 `Edit`、写 `Write`，能用它们就不要开 shell。
+
+## 禁止的 Linux / bash 写法
+
+不要把下列命令交给 `Bash`（cmd.exe 不认，会报「不是内部或外部命令」），也不要在 PowerShell 里混用 bash 语法（如 `sed -i`、`head -n`、`VAR=1 cmd`）：
+`ls` `cat` `head` `tail` `find` `grep` `sed` `awk` `cut` `sort` `uniq` `wc` `xargs` `rm` `cp` `mv` `touch` `chmod` `chown` `ln` `which` `source` `export` `env` `uname` `ps` `kill` `date` `python3` `pip3`、`bash`/`sh` 脚本、`wsl`；
+也不要使用 heredoc（`cat <<EOF`）、`$(...)` bash 命令替换、`~`、`/tmp`、`/dev/null`、`set -e`。
+PowerShell 虽然有 `ls`/`cat`/`rm` 等别名，也请写完整 cmdlet 名（`Get-ChildItem` / `Get-Content` / `Remove-Item`），保持清晰。
+
+## Linux → Windows 等价写法
+
+| 要做的事 | cmd（`Bash` 工具） | PowerShell（`PowerShell` 工具） |
+| --- | --- | --- |
+| 列目录 | `dir "路径"` | `Get-ChildItem "路径"` |
+| 看文件内容 | `type "文件"`（优先 `Read`） | `Get-Content "文件"`（优先 `Read`） |
+| 删文件 / 目录 | `del /q "文件"` / `rmdir /s /q "目录"` | `Remove-Item -Recurse -Force "路径"` |
+| 查命令是否存在 | `where python` | `Get-Command python` |
+| 环境变量 | `echo %PATH%`；`set K=V`（仅本次调用内生效） | `$env:PATH`；`$env:K = 'V'` |
+| 找字符串 | `findstr /s /n "词" "目录\*"`（优先 `Grep`） | `Select-String -Path "路径" -Pattern "词"`（优先 `Grep`） |
+| 当前日期时间 | `%DATE% %TIME%`（不要运行 `date`，cmd 会进入修改日期交互） | `Get-Date` |
+| 串联命令 | `a && b`（`;` 在 cmd 不是分隔符） | `a; b` |
+| 网络请求 | `curl.exe "url"` | `Invoke-WebRequest -Uri "url" -UseBasicParsing` / `Invoke-RestMethod "url"` |
+| 进程 | `tasklist`；`taskkill /PID 123 /F` | `Get-Process`；`Stop-Process -Id 123 -Force` |
+| 空设备 / 临时目录 | `NUL`；`%TEMP%` 或工作区 `tmp\` | `$null`；`$env:TEMP` 或工作区 `tmp\` |
+
+## 脚本、路径与编码
+
+- **长代码一律写脚本文件再跑**，不要塞进命令行：
+  - Python：写到 `tmp\xxx.py`，再执行 `python tmp\xxx.py`。`python` / `node` 别名已指向桌面端内置运行时；不要用 `python3`，不要 `python -c "…大量引号…"`（cmd 引号转义极易出错）。
+  - PowerShell：写到 `tmp\xxx.ps1`，再用 `PowerShell` 工具执行 `& "tmp\xxx.ps1"`（或 `powershell -NoProfile -ExecutionPolicy Bypass -File "tmp\xxx.ps1"`）。
+- 路径用反斜杠并加双引号（cmd 不认单引号，带空格的路径必须引号）；优先绝对路径，不要用 `cd` 留下隐式状态。PowerShell 每条命令独立，也不依赖上一条的变量或当前目录。
+- PowerShell 语法：条件写 `if (Test-Path "x") { ... } else { ... }`，调带空格路径用 `& "C:\path\app.exe"`；不写 bash 的 `[ -f x ]`。
+- 中文/编码：Windows PowerShell 5.1 控制台代码页可能不是 UTF-8。脚本开头设 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`；Python 脚本可 `sys.stdout.reconfigure(encoding="utf-8")`；或把结果写文件后用 `Read` 查看。
+- 改文件一律用 `Write` / `Edit`（或 Python 脚本），不要在 shell 里用 `echo xxx > file`、`cat <<EOF`、`sed -i`。
+
+## 失败即改，不要重复提交 Linux 命令
+
+命令输出 `不是内部或外部命令，也不是可运行的程序或批处理文件`、`不是可识别的操作`、`The term 'xxx' is not recognized`、`command not found`，或报错里出现 `'ls'`/`'cat'` 等 Linux 命令名时（cmd 的中文报错可能显示为乱码，英文报错、命令名与退出码同样可信），说明你用了 Linux 命令或 bash 语法：**立刻改写成上面的 Windows 等价写法（cmd 或 PowerShell），不要原样重试，也不要用 `bash` / `wsl` 去跑 Linux 命令**。
 """
+
+# Windows 上 Bash 工具实际是 cmd.exe；覆盖 upstream 的英文 bash 描述，避免诱导模型写 Unix 命令。
+WINDOWS_BASH_DESCRIPTION = """Runs a command through cmd.exe on this Windows machine (NOT bash/zsh).
+
+IMPORTANT: This is a Windows machine. Write Windows cmd.exe commands only. Do NOT use Unix/Linux commands or bash syntax such as ls, cat, head, tail, find, grep, sed, awk, rm, cp, mv, touch, chmod, source, export, which, python3, heredocs (<<EOF), ~, /tmp, /dev/null, or $(...) command substitution — they do not exist or behave differently in cmd.exe and will fail.
+
+For PowerShell commands (preferred for anything beyond a simple cmd one-liner: file/JSON/text processing, pipelines, system info, downloads), use the dedicated PowerShell tool instead.
+
+Prefer dedicated tools over shell commands:
+ - File search: Glob (NOT dir / find)
+ - Content search: Grep (NOT findstr / Select-String)
+ - Read files: Read (NOT type / Get-Content)
+ - Edit files: Edit
+ - Write files: Write (NOT echo > ... or heredoc)
+ - Communicate with the user: reply directly (NOT echo)
+
+# Instructions
+ - Shell state does not persist between calls; prefer absolute paths and avoid `cd`.
+ - Always wrap paths containing spaces in double quotes (cmd.exe does not recognize single quotes).
+ - Chain dependent commands with `&&` (`;` is NOT a command separator in cmd.exe). Do not put multiple lines into one call.
+ - Write long code to a script file and run it (e.g. `python tmp\\xxx.py`) instead of `python -c "..."` with heavy quoting. `python` and `node` point to the bundled runtimes; never use `python3`.
+ - You may pass an optional timeout in milliseconds (up to 600000ms / 10 minutes; default 120000ms).
+ - Run independent commands in parallel tool calls. Keep dependent commands together with `&&`.
+ - Use `NUL` (not `/dev/null`) and the workspace `tmp\\` folder or `%TEMP%` (not `/tmp`).
+ - If a command fails with "'...' is not recognized as an internal or external command" or a similar error, you used a Linux/Unix command or bash syntax: immediately rewrite it with Windows cmd.exe or PowerShell syntax. Do not retry the same command.
+ - For git commands: prefer new commits over amending; avoid destructive git operations; never skip hooks unless the user explicitly asks.
+ - Avoid unnecessary `sleep`; if you must, keep it 1-5 seconds."""
 
 # 替掉 AgenticMemoryMiddleware 默认的英文长模板（DEFAULT_MEMORY_INSTRUCTIONS）。
 # 为什么要替：英文 300 行模板每轮往系统提示里塞一遍，模型往往只当背景 noise；

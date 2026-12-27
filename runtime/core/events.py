@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import time
 from collections import defaultdict
@@ -42,15 +43,19 @@ EVT_TURN_KEEPALIVE = "turn.keepalive"
 
 TERMINAL_EVENT_TYPES = {EVT_TURN_COMPLETED, EVT_TURN_FAILED, EVT_TURN_INTERRUPTED}
 
-_QUEUES: dict[str, asyncio.Queue] = defaultdict(asyncio.Queue)
+# 每个订阅者一条独立队列：同一轮次/会话可能有多个连接短暂并存（断线重连、重开会话），
+# 共享队列会让多个消费者互相抢帧，每个订阅者都只拿到一部分帧
+_SUBSCRIBERS: dict[str, set[asyncio.Queue]] = defaultdict(set)
 _BUFFERS: dict[str, list[dict]] = defaultdict(list)
 _MAX_BUFFER = 10000
-# 每个会话一条广播队列，前端常驻订阅，用于连续发送队列的实时同步
-_SESSION_QUEUES: dict[int, asyncio.Queue] = defaultdict(asyncio.Queue)
+# 会话级事件同样按订阅者分发，前端常驻订阅用于连续发送队列的实时同步
+_SESSION_SUBSCRIBERS: dict[int, set[asyncio.Queue]] = defaultdict(set)
+# 全局单调递增帧序号：buffer 补发与实时队列可能有重叠，订阅端按 seq 去重
+_EVENT_SEQ = itertools.count(1)
 
 
 def _event_dict(event_type: str, turn_id: str, payload: Optional[dict]) -> dict:
-    return {"type": event_type, "turnId": turn_id,
+    return {"type": event_type, "turnId": turn_id, "seq": next(_EVENT_SEQ),
             "ts": int(time.time() * 1000), **(payload or {})}
 
 
@@ -65,10 +70,8 @@ async def publish(turn_id: str, event_type: str, payload: Optional[dict] = None)
     buf.append(item)
     if len(buf) > _MAX_BUFFER:
         del buf[: len(buf) - _MAX_BUFFER]
-    await _QUEUES[turn_id].put(item)
-    if event_type in TERMINAL_EVENT_TYPES:
-        # 给订阅者留一个哨兵，之后允许清理队列
-        await _QUEUES[turn_id].put(None)
+    for q in list(_SUBSCRIBERS.get(turn_id, ())):
+        q.put_nowait(item)
 
 
 def get_buffer(turn_id: str) -> list[dict]:
@@ -80,45 +83,65 @@ async def publish_session(session_id: int, event_type: str,
     """会话级事件（队列增删改、轮次起止），供前端常驻 SSE 订阅。"""
     item = {"type": event_type, "sessionId": session_id,
             "ts": int(time.time() * 1000), **(payload or {})}
-    await _SESSION_QUEUES[session_id].put(item)
+    for q in list(_SESSION_SUBSCRIBERS.get(session_id, ())):
+        q.put_nowait(item)
 
 
 async def subscribe_session(session_id: int, snapshot: dict) -> AsyncIterator[str]:
     """先给一份当前快照，再持续推送队列变化；带注释型 keepalive。"""
     first = {"type": EVT_QUEUE_CHANGED, "sessionId": session_id,
              "ts": int(time.time() * 1000), **snapshot}
-    yield "data: " + json.dumps(first, ensure_ascii=False, default=str) + "\n\n"
-    q = _SESSION_QUEUES[session_id]
-    while True:
-        try:
-            item = await asyncio.wait_for(q.get(), timeout=15.0)
-        except asyncio.TimeoutError:
-            yield ": keepalive\n\n"
-            continue
-        yield "data: " + json.dumps(item, ensure_ascii=False, default=str) + "\n\n"
+    q: asyncio.Queue = asyncio.Queue()
+    subs = _SESSION_SUBSCRIBERS[session_id]
+    subs.add(q)
+    try:
+        yield "data: " + json.dumps(first, ensure_ascii=False, default=str) + "\n\n"
+        while True:
+            try:
+                item = await asyncio.wait_for(q.get(), timeout=15.0)
+            except asyncio.TimeoutError:
+                yield ": keepalive\n\n"
+                continue
+            yield "data: " + json.dumps(item, ensure_ascii=False, default=str) + "\n\n"
+    finally:
+        subs.discard(q)
+        if not subs:
+            _SESSION_SUBSCRIBERS.pop(session_id, None)
 
 
 async def subscribe(turn_id: str) -> AsyncIterator[str]:
-    """先补发已产生帧（晚订阅者不丢片），再实时消费到终态帧。"""
+    """先补发已产生帧（晚订阅者不丢片），再实时消费到终态帧。
+
+    每个订阅者一条独立队列：重连瞬间新旧连接短暂并存、重开会话重新订阅时，
+    各收各的帧，不会像共享队列那样互相抢帧导致内容缺失。
+    """
+    q: asyncio.Queue = asyncio.Queue()
+    # 先注册队列再读 buffer：两步之间发布的帧进队列后按 seq 去重，既不漏也不重
+    subs = _SUBSCRIBERS[turn_id]
+    subs.add(q)
     row = db.turn_row(turn_id)
     sent = 0
+    last_seq = 0
     buffered = get_buffer(turn_id)
-    for item in buffered:
-        yield "data: " + json.dumps(item, ensure_ascii=False, default=str) + "\n\n"
-        sent += 1
-        if item.get("type") in TERMINAL_EVENT_TYPES:
+    try:
+        for item in buffered:
+            seq = int(item.get("seq") or 0)
+            if seq and seq <= last_seq:
+                continue
+            last_seq = max(last_seq, seq)
+            yield "data: " + json.dumps(item, ensure_ascii=False, default=str) + "\n\n"
+            sent += 1
+            if item.get("type") in TERMINAL_EVENT_TYPES:
+                return
+
+        # 进程重启 / 已终态历史轮次：内存 buffer 为空，从 SQLite 回放
+        if row and row["status"] in db.TERMINAL_STATUSES:
+            if sent == 0:
+                async for frame in replay_from_db(turn_id):
+                    yield frame
             return
 
-    # 进程重启 / 已终态历史轮次：内存 buffer 为空，从 SQLite 回放
-    if row and row["status"] in db.TERMINAL_STATUSES:
-        if sent == 0:
-            async for frame in replay_from_db(turn_id):
-                yield frame
-        return
-
-    q = _QUEUES[turn_id]
-    idle_checks = 0
-    try:
+        idle_checks = 0
         while True:
             try:
                 item = await asyncio.wait_for(q.get(), timeout=2.0)
@@ -127,8 +150,12 @@ async def subscribe(turn_id: str) -> AsyncIterator[str]:
                 if idle_checks >= 3:
                     cur = db.turn_row(turn_id)
                     if cur and cur["status"] in db.TERMINAL_STATUSES:
-                        async for frame in replay_from_db(turn_id):
-                            yield frame
+                        if sent == 0:
+                            async for frame in replay_from_db(turn_id):
+                                yield frame
+                        else:
+                            # 已经发过缓冲内容：只补终态帧，别把正文整段重放一遍
+                            yield _terminal_frame(turn_id, cur)
                         return
                 # 每 20s（10 次 * 2s 超时）补发一帧心跳：长时间运行的工具/模型
                 # 调用期间没有增量帧，前端靠此帧判定连接仍然存活、不弹超时提示
@@ -136,18 +163,23 @@ async def subscribe(turn_id: str) -> AsyncIterator[str]:
                     yield sse_frame(EVT_TURN_KEEPALIVE, turn_id, {})
                 continue
             idle_checks = 0
-            if item is None:
-                return
-            if sent >= 0 and item.get("ts", 0) < (buffered[-1]["ts"] if buffered else 0):
+            seq = int(item.get("seq") or 0)
+            # buffer 补发过的帧（注册后、读完 buffer 前又进队列的）按 seq 跳过
+            if seq and seq <= last_seq:
                 continue
+            last_seq = max(last_seq, seq)
             yield "data: " + json.dumps(item, ensure_ascii=False, default=str) + "\n\n"
             if item.get("type") in TERMINAL_EVENT_TYPES:
                 return
     finally:
-        # 终态后清理缓冲，避免长时间运行内存增长
-        if row and row["status"] in db.TERMINAL_STATUSES:
+        subs.discard(q)
+        if not subs:
+            _SUBSCRIBERS.pop(turn_id, None)
+        # 终态后清理缓冲，避免长时间运行内存增长（按当下真实状态判断，
+        # 订阅开始时轮次还在运行也会在收口后被清掉）
+        cur = db.turn_row(turn_id)
+        if cur and cur["status"] in db.TERMINAL_STATUSES:
             _BUFFERS.pop(turn_id, None)
-            _QUEUES.pop(turn_id, None)
 
 
 REPLAY_PREVIEW_MAX = 400
@@ -188,6 +220,27 @@ def _replay_tool_result(st: dict) -> dict:
     if st.get("error"):
         payload["error"] = st["error"]
     return payload
+
+
+def _terminal_frame(turn_id: str, row: dict, summary: Optional[dict] = None) -> str:
+    """按轮次行状态生成终态帧（与 replay_from_db 尾部同一口径）。"""
+    status = row["status"]
+    if status == db.TURN_COMPLETED:
+        return sse_frame(EVT_TURN_COMPLETED, turn_id, {"content": row["content"] or ""})
+    if status == db.TURN_INTERRUPTED:
+        frame = {"reason": row["error"] or "本轮已中断"}
+        if summary is None:
+            summary = db.jload(row["trace_summary"], {})
+        # AskUser 挂起的结构化问题落在 trace_summary：回放也要还原答题表单
+        if isinstance(summary, dict):
+            for key in ("question", "pendingQuestions"):
+                if summary.get(key):
+                    frame[key] = summary[key]
+            # resumable=False 是有效值，不能按 truthy 过滤
+            if isinstance(summary.get("resumable"), bool):
+                frame["resumable"] = summary["resumable"]
+        return sse_frame(EVT_TURN_INTERRUPTED, turn_id, frame)
+    return sse_frame(EVT_TURN_FAILED, turn_id, {"error": row["error"] or "failed"})
 
 
 async def replay_from_db(turn_id: str) -> AsyncIterator[str]:
@@ -246,19 +299,4 @@ async def replay_from_db(turn_id: str) -> AsyncIterator[str]:
     summary = db.jload(row["trace_summary"], {})
     if summary:
         yield sse_frame(EVT_TURN_USAGE, turn_id, {"summary": summary})
-    status = row["status"]
-    if status == db.TURN_COMPLETED:
-        yield sse_frame(EVT_TURN_COMPLETED, turn_id, {"content": row["content"] or ""})
-    elif status == db.TURN_INTERRUPTED:
-        frame = {"reason": row["error"] or "本轮已中断"}
-        # AskUser 挂起的结构化问题落在 trace_summary：回放也要还原答题表单
-        if isinstance(summary, dict):
-            for key in ("question", "pendingQuestions"):
-                if summary.get(key):
-                    frame[key] = summary[key]
-            # resumable=False 是有效值，不能按 truthy 过滤
-            if isinstance(summary.get("resumable"), bool):
-                frame["resumable"] = summary["resumable"]
-        yield sse_frame(EVT_TURN_INTERRUPTED, turn_id, frame)
-    else:
-        yield sse_frame(EVT_TURN_FAILED, turn_id, {"error": row["error"] or "failed"})
+    yield _terminal_frame(turn_id, row, summary)

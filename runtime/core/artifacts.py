@@ -144,7 +144,8 @@ class WorkspaceArtifactWatcher:
         while not self._stop_event.is_set():
             try:
                 await asyncio.sleep(POLL_INTERVAL)
-                files = self.scan()
+                # 扫盘是同步文件系统 IO：丢到线程池，工作区大/网络盘时不阻塞事件循环
+                files = await asyncio.to_thread(self.scan)
                 if files and self._on_files is not None:
                     await self._on_files(files)
             except asyncio.CancelledError:

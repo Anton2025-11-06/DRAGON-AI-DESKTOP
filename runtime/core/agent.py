@@ -7,6 +7,8 @@ ToolErrorRecovery，以及桌面端独有的工具权限审批中间件。
 """
 from __future__ import annotations
 
+import copy
+import os
 from typing import Any, Optional
 
 from agentscope.agent import Agent, ContextConfig, InjectionConfig, ReActConfig
@@ -14,8 +16,8 @@ from agentscope.middleware import AgenticMemoryMiddleware
 from agentscope.permission import AdditionalWorkingDirectory, PermissionMode
 from agentscope.state import AgentState
 from agentscope.tool import (
-    AskUser, Bash, Edit, Glob, Grep, Read, TaskCreate, TaskGet, TaskList,
-    TaskUpdate, Toolkit, Write,
+    AskUser, Bash, Edit, Glob, Grep, PowerShell, Read, TaskCreate, TaskGet,
+    TaskList, TaskUpdate, Toolkit, Write,
 )
 
 from . import config
@@ -25,7 +27,8 @@ from .middlewares import (
     ToolErrorRecovery,
 )
 from .prompts import (
-    MEMORY_INSTRUCTIONS_ZH, RUNTIME_STATE_TEMPLATE, render_base_prompt,
+    MEMORY_INSTRUCTIONS_ZH, RUNTIME_STATE_TEMPLATE, WINDOWS_BASH_DESCRIPTION,
+    append_windows_appendix, render_base_prompt,
 )
 from .purpose import purpose_middlewares, with_purpose_schema
 from .tools import PresentLink, PresentOutput
@@ -98,6 +101,18 @@ async def build_toolkit(workspace: Any, mounted_tools: list | None = None,
         # 审批在最外层（等用户点授权的工夫不占锁），路径锁收在工具执行前
         return [*_middlewares(), PathLockMiddleware()]
 
+    def _windows_bash(tool: Any) -> Any:
+        # Bash 工具在 Windows 上由 cmd.exe 执行；upstream 的英文 bash 描述会诱导模型写 Unix 命令。
+        if os.name != "nt":
+            return tool
+        tool.description = WINDOWS_BASH_DESCRIPTION
+        schema = copy.deepcopy(getattr(tool, "input_schema", None) or {})
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(props, dict) and isinstance(props.get("command"), dict):
+            props["command"]["description"] = "The Windows cmd.exe command to execute (not bash)."
+        tool.input_schema = schema
+        return tool
+
     def _parallel_write(tool: Any) -> Any:
         # 写多个文件时让 Agent 把它们放进同一个并发批次；写同一个文件由
         # PathLockMiddleware 排队。is_concurrency_safe 在 agentscope 里只被
@@ -111,7 +126,9 @@ async def build_toolkit(workspace: Any, mounted_tools: list | None = None,
         Grep(backend=backend, middlewares=_middlewares()),
         _parallel_write(Write(backend=backend, middlewares=_write_middlewares())),
         _parallel_write(Edit(backend=backend, middlewares=_write_middlewares())),
-        Bash(backend=backend, cwd=workspace.workdir, middlewares=_middlewares()),
+        *([PowerShell(backend=backend, cwd=workspace.workdir, middlewares=_middlewares())]
+          if os.name == "nt" else []),
+        _windows_bash(Bash(backend=backend, cwd=workspace.workdir, middlewares=_middlewares())),
         TaskCreate(middlewares=purpose_middlewares()),
         TaskUpdate(middlewares=purpose_middlewares()),
         TaskList(middlewares=purpose_middlewares()),
@@ -134,6 +151,10 @@ async def _build_system_prompt(workspace: Any, mount_summary: Optional[dict] = N
                                prompt_suffix: str = "") -> str:
     if base_prompt is None:
         base_prompt = render_base_prompt(str(getattr(workspace, "workdir", "")))
+    else:
+        # 编排模式会传入自定义 systemPrompt，不经过 render_base_prompt；这里补上
+        # Windows 命令附录，避免 PowerShell / cmd 约束在编排模式下丢失。
+        base_prompt = append_windows_appendix(base_prompt)
     prompt = base_prompt + _mount_section(mount_summary)
     if prompt_suffix:
         prompt += prompt_suffix
