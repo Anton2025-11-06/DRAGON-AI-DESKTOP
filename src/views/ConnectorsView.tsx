@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Plus, Trash2, RefreshCw, CloudDownload, KeyRound, Server, Inbox, Plug, X, Pencil,
-  Activity, Sparkles, Compass, UploadCloud, Loader2,
+  Activity, Sparkles, Compass, UploadCloud, Loader2, Monitor,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useAppStore } from '../store/useAppStore';
@@ -474,7 +474,7 @@ export default function ConnectorsView() {
           </div>
           <div className="panel-scroll">
             {items.length === 0 && <div className="muted small" style={{ textAlign: 'center', padding: 18 }}>
-              <div style={{ opacity: .55, marginBottom: 4 }}><Inbox size={22} /></div>
+              <div style={{ opacity: .55, marginBottom: 4 }}><Inbox size={18} /></div>
               暂无连接器：同步云端，或从常用目录 / 自定义添加
             </div>}
             <div className="conn-cards">
@@ -485,70 +485,74 @@ export default function ConnectorsView() {
                 const urlLine = builtin
                   ? '内置 Windows 桌面操控（computer_use_* 工具）'
                   : (c.url || c.command || (c.cloudId ? '云端托管（地址未下发）' : '未配置连接地址'));
+                const titleTip = [c.description, urlLine].filter(Boolean).join('\n');
                 return (
-                <div className="conn-card" key={c.id} style={builtin && !c.status ? { opacity: .62 } : undefined}>
-                  <div className="row-between">
-                    <div className="row" style={{ minWidth: 0 }}>
-                      {builtin
-                        ? <span className={`dot ${c.status ? 'ok' : ''}`} title={c.status ? '已启用' : '已停用'} />
-                        : authDot(c)}
-                      <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</strong>
-                    </div>
-                    <div className="row" style={{ gap: 2 }}>
+                <div className="list-row" key={c.id} style={builtin && !c.status ? { opacity: .62 } : undefined}>
+                  <span className={`list-row-ic ${builtin ? '' : 'blue'}`}>
+                    {builtin ? <Monitor size={15} /> : <Plug size={15} />}
+                    {builtin
+                      ? <span className={`dot ${c.status ? 'ok' : ''}`} title={c.status ? '已启用' : '已停用'} />
+                      : authDot(c)}
+                  </span>
+                  <div className="list-row-main">
+                    <div className="list-row-head">
+                      <span className="list-row-title" title={c.name}>{c.name}</span>
                       {builtin ? (
-                        <button className="btn sm" title={c.status ? '停用后对话中将不再提供电脑操控工具' : '重新启用电脑操控'}
-                          onClick={() => toggleBuiltin(c)}>{c.status ? '停用' : '启用'}</button>
-                      ) : (<>
-                        {authType !== 'NONE' && (
-                          <button className="btn sm" title="按该连接声明的认证方式完成凭证填写 / 扫码 / 登录"
-                            onClick={() => openAuth(c)}>
-                            <KeyRound size={12} /> {isCliAuth(c)
-                              ? (authOn(c) ? '重新认证' : '认证')
-                              : (authOn(c) ? '重新认证' : '连接认证')}
-                          </button>
-                        )}
-                        <button className="icon-btn" title="测试连接 · 查看工具数量/详情并做工具调用测试"
-                          onClick={() => setToolsTarget(c)}>
-                          <Activity size={13} />
-                        </button>
-                        <button className="icon-btn" title="编辑" onClick={() => openEdit(c)}><Pencil size={13} /></button>
-                        <button className="icon-btn" title="删除" onClick={() => askConfirm({
-                          title: '删除连接器',
-                          message: `将删除「${c.name}」的本地配置；云端副本不受影响。`,
-                          confirmLabel: '删除', danger: true,
-                          onConfirm: async () => {
-                            try { await api.deleteConnector(c.id); load(); }
-                            catch (e: any) { notify(e.message); }
-                          },
-                        })}><Trash2 size={13} /></button>
-                      </>)}
+                        <>
+                          <span className="badge">内置</span>
+                          <span className="badge">{TYPE_LABEL[c.type] || c.type}</span>
+                          {!c.status && <span className="badge">已停用</span>}
+                        </>
+                      ) : (
+                        <>
+                          <span className="badge">{TYPE_LABEL[c.type] || c.type}</span>
+                          {authType !== 'NONE' && (
+                            <span className={`badge auth-${authType.toLowerCase()}`}>{AUTH_LABEL[authType] || authType}</span>
+                          )}
+                          {authType !== 'NONE' && st && (
+                            st.authorized && !st.expired
+                              ? <span className="badge ok" title={fmtExpiry(st.expiresAt) ? `有效期至 ${fmtExpiry(st.expiresAt)}` : '长期有效'}>已认证</span>
+                              : <span className={`badge ${st.expired ? 'err' : 'wait'}`}>{st.expired ? '认证已过期' : '未认证'}</span>
+                          )}
+                          {(c.source === 'cloud' || c.cloudId) && <span className="badge cloud">云端</span>}
+                          {!c.status && <span className="badge">已停用</span>}
+                        </>
+                      )}
                     </div>
-                  </div>
-                  <div className="small faint mono conn-url" title={urlLine}>{urlLine}</div>
-                  <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                    {builtin ? (
-                      <>
-                        <span className="badge">内置</span>
-                        <span className="badge">{TYPE_LABEL[c.type] || c.type}</span>
-                        {!c.status && <span className="badge">已停用</span>}
-                      </>
-                    ) : (
-                      <>
-                        <span className="badge">{TYPE_LABEL[c.type] || c.type}</span>
-                        {authType !== 'NONE' && (
-                          <span className={`badge auth-${authType.toLowerCase()}`}>{AUTH_LABEL[authType] || authType}</span>
-                        )}
-                        {authType !== 'NONE' && st && (
-                          st.authorized && !st.expired
-                            ? <span className="badge ok" title={fmtExpiry(st.expiresAt) ? `有效期至 ${fmtExpiry(st.expiresAt)}` : '长期有效'}>已认证</span>
-                            : <span className={`badge ${st.expired ? 'err' : 'wait'}`}>{st.expired ? '认证已过期' : '未认证'}</span>
-                        )}
-                        {(c.source === 'cloud' || c.cloudId) && <span className="badge cloud">云端</span>}
-                        {!c.status && <span className="badge">已停用</span>}
-                      </>
+                    <div className="list-row-sub" title={titleTip}>{c.description || urlLine}</div>
+                    {c.description && (
+                      <div className="list-row-sub mono" title={urlLine}>{urlLine}</div>
                     )}
                   </div>
-                  {c.description && <div className="small muted clamp2" style={{ marginTop: 6 }} title={c.description}>{c.description}</div>}
+                  <div className="list-row-actions">
+                    {builtin ? (
+                      <button className="btn ghost xs" title={c.status ? '停用后对话中将不再提供电脑操控工具' : '重新启用电脑操控'}
+                        onClick={() => toggleBuiltin(c)}>{c.status ? '停用' : '启用'}</button>
+                    ) : (<>
+                      {authType !== 'NONE' && (
+                        <button className="btn ghost xs" title="按该连接声明的认证方式完成凭证填写 / 扫码 / 登录"
+                          onClick={() => openAuth(c)}>
+                          <KeyRound size={12} /> {isCliAuth(c)
+                            ? (authOn(c) ? '重新认证' : '认证')
+                            : (authOn(c) ? '重新认证' : '连接认证')}
+                        </button>
+                      )}
+                      <button className="icon-btn" title="测试连接 · 查看工具数量/详情并做工具调用测试"
+                        onClick={() => setToolsTarget(c)}>
+                        <Activity size={14} />
+                      </button>
+                      <button className="icon-btn" title="编辑" onClick={() => openEdit(c)}><Pencil size={14} /></button>
+                      <button className="icon-btn danger" title="删除" onClick={() => askConfirm({
+                        title: '删除连接器',
+                        message: `将删除「${c.name}」的本地配置；云端副本不受影响。`,
+                        confirmLabel: '删除', danger: true,
+                        onConfirm: async () => {
+                          try { await api.deleteConnector(c.id); load(); }
+                          catch (e: any) { notify(e.message); }
+                        },
+                      })}><Trash2 size={14} /></button>
+                    </>)}
+                  </div>
                 </div>
                 );
               })}
@@ -565,8 +569,8 @@ export default function ConnectorsView() {
             <div className="small muted" style={{ padding: '12px 4px', lineHeight: 1.7 }}>
               点右上角「自定义连接器」或常用目录开始配置，字段与云端连接器管理页一致。<br />
               连接类型：SSE / Streamable HTTP 填连接地址；STDIO 填启动命令与参数。<br />
-              认证方式：无需认证 / 静态凭证 / OAuth 跳转 / 设备码授权 / CLI 托管登录；需要登录的连接保存后点卡片上的「连接认证」。<br />
-              保存后点卡片上的测试按钮可测试连接、查看工具数量与详情，并对单个工具做调用测试。<br />
+              认证方式：无需认证 / 静态凭证 / OAuth 跳转 / 设备码授权 / CLI 托管登录；需要登录的连接保存后点行上的「连接认证」。<br />
+              保存后点行上的测试按钮可测试连接、查看工具数量与详情，并对单个工具做调用测试。<br />
               云端关联的连接保存时会同步更新云端；本地新建的保存后可「保存并同步到云端」。
             </div>
           ) : (
@@ -668,7 +672,7 @@ export default function ConnectorsView() {
                   <div className="small faint">该连接器已关联云端，保存将同步更新云端配置。</div>
                 )}
                 {form.authType === 'CLI' && (
-                  <div className="small faint">CLI 托管的登录态在云端沙箱里维护，保存（并同步到云端）后点卡片上的「认证」扫码登录。</div>
+                  <div className="small faint">CLI 托管的登录态在云端沙箱里维护，保存（并同步到云端）后点行上的「认证」扫码登录。</div>
                 )}
 
                 <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
@@ -726,7 +730,7 @@ export default function ConnectorsView() {
                   <div className="tools-inline">
                     <div className="row-between" style={{ marginBottom: 6 }}>
                       <strong className="small">工具详情（{testResult.tools.length}）</strong>
-                      <span className="small faint">点工具行展开参数；调用测试请保存后在卡片上打开</span>
+                      <span className="small faint">点工具行展开参数；调用测试请保存后在行上打开</span>
                     </div>
                     <ToolList tools={testResult.tools} />
                   </div>

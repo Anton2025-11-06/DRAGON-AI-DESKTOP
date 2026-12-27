@@ -10,7 +10,7 @@ const EMPTY = {
 };
 
 /** 列表行 → 编辑表单：兼容新旧字段名（modelName/model_name、baseUrl/base_url）；
- *  密钥不回显，留空保存时后端沿用原密钥。 */
+ *  密钥按明文回显（后端 apiKey 原文下发），留空保存时后端沿用原密钥。 */
 function toForm(m: any) {
   return {
     ...EMPTY,
@@ -19,7 +19,7 @@ function toForm(m: any) {
     provider: m.provider || 'openai',
     modelName: m.modelName ?? m.model_name ?? '',
     baseUrl: m.baseUrl ?? m.base_url ?? '',
-    apiKey: '',
+    apiKey: String(m.apiKey ?? ''),
     supportsFunctionCall: !!(m.supportsFunctionCall ?? m.supports_function_call),
     supportsAudio: !!(m.supportsAudio ?? m.supports_audio),
     status: m.status !== false && m.status !== 0,
@@ -37,9 +37,6 @@ export default function ModelsView() {
   const formRef = useRef<HTMLDivElement>(null);
   const formBodyRef = useRef<HTMLDivElement>(null);
   const apiKeyRef = useRef<HTMLInputElement>(null);
-  // 正在编辑的模型行：只用来回显原密钥掩码（密钥原文后端不下发）
-  const editingItem = form.id ? items.find((m) => m.id === form.id) : null;
-  const editingMask = editingItem?.apiKeyMasked || '';
 
   const beginEdit = (m: any) => {
     setForm(toForm(m));
@@ -148,7 +145,7 @@ export default function ModelsView() {
         <button className="btn" onClick={load}><RefreshCw size={14} /> 刷新</button>
       </div>
 
-      <div className="grid fixed-panels" style={{ gridTemplateColumns: '1fr 360px' }}>
+      <div className="grid fixed-panels" style={{ gridTemplateColumns: 'minmax(0, 1fr) 360px' }}>
         <div className="card panel">
           <div className="row-between" style={{ marginBottom: 10 }}>
             <strong><span className="mgr-icon"><Server size={14} /></span> 本地模型 ({items.length})</strong>
@@ -185,7 +182,9 @@ export default function ModelsView() {
                     </div>
                   )}
                   <div className="row small faint" style={{ gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
-                    <span className="badge">密钥 {m.apiKeyMasked || '未设置'}</span>
+                    <span className="badge mono key-badge" title={m.apiKey ? 'API 密钥（明文）' : '未设置密钥'}>
+                      密钥 {m.apiKey || '未设置'}
+                    </span>
                     <span className="badge">{canCallTools ? '支持工具调用' : '不支持工具调用'}</span>
                     {canAudio && <span className="badge">语音转写端点</span>}
                   </div>
@@ -193,29 +192,31 @@ export default function ModelsView() {
                     <div className="small mt8" style={{ color: 'var(--red)' }}>{testResult[m.id].text}</div>
                   )}
                 </div>
-                <button className="btn sm" onClick={() => setActiveModel(m.id)}><Check size={12} /> 选用</button>
-                <button className="btn sm" onClick={async () => {
-                  try {
-                    await api.updateSettings({ asrModelId: m.id });
-                    notify(`语音输入将优先使用「${m.name}」`);
-                    load();
-                  } catch (e: any) { notify(e.message); }
-                }}><Mic size={12} /> 设为语音模型</button>
-                <button className="btn sm" onClick={() => beginEdit(m)}><Pencil size={12} /> 编辑</button>
-                <button className="btn sm" disabled={testing === m.id} onClick={() => test(m.id)}>
-                  {testing === m.id ? <Loader2 size={12} className="spin" /> : <Zap size={12} />}
-                  {testing === m.id ? '测试中' : '测试'}
-                </button>
-                <button className="icon-btn" title="删除模型" onClick={() => askConfirm({
-                  title: '删除模型配置',
-                  message: `将删除「${m.name}」的本地配置（含密钥），不影响云端已授权模型。`,
-                  confirmLabel: '删除', danger: true,
-                  onConfirm: async () => {
-                    await api.deleteModel(m.id);
-                    if (form.id === m.id) setForm({ ...EMPTY });
-                    load();
-                  },
-                })}><Trash2 size={13} /></button>
+                <div className="row model-row-actions">
+                  <button className="btn sm" onClick={() => setActiveModel(m.id)}><Check size={12} /> 选用</button>
+                  <button className="btn sm" onClick={async () => {
+                    try {
+                      await api.updateSettings({ asrModelId: m.id });
+                      notify(`语音输入将优先使用「${m.name}」`);
+                      load();
+                    } catch (e: any) { notify(e.message); }
+                  }}><Mic size={12} /> 设为语音模型</button>
+                  <button className="btn sm" onClick={() => beginEdit(m)}><Pencil size={12} /> 编辑</button>
+                  <button className="btn sm" disabled={testing === m.id} onClick={() => test(m.id)}>
+                    {testing === m.id ? <Loader2 size={12} className="spin" /> : <Zap size={12} />}
+                    {testing === m.id ? '测试中' : '测试'}
+                  </button>
+                  <button className="icon-btn" title="删除模型" onClick={() => askConfirm({
+                    title: '删除模型配置',
+                    message: `将删除「${m.name}」的本地配置（含密钥），不影响云端已授权模型。`,
+                    confirmLabel: '删除', danger: true,
+                    onConfirm: async () => {
+                      await api.deleteModel(m.id);
+                      if (form.id === m.id) setForm({ ...EMPTY });
+                      load();
+                    },
+                  })}><Trash2 size={13} /></button>
+                </div>
               </div>
             );
           })}
@@ -249,10 +250,8 @@ export default function ModelsView() {
             <div className="field"><label>接口地址</label>
               <input className="input" value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} /></div>
             <div className="field"><label>API 密钥{form.id ? '（留空则沿用原密钥）' : ''}</label>
-              <input className="input" ref={apiKeyRef} type="password" value={form.apiKey}
-                placeholder={form.id
-                  ? `留空保持不变${editingMask ? ` · 当前 ${editingMask}` : ' · 当前未设置'}`
-                  : 'sk-...'}
+              <input className="input mono" ref={apiKeyRef} type="text" autoComplete="off" spellCheck={false}
+                value={form.apiKey} placeholder="sk-..."
                 onChange={(e) => setForm({ ...form, apiKey: e.target.value })} /></div>
             <label className="row small muted"><input type="checkbox" checked={form.supportsFunctionCall}
               onChange={(e) => setForm({ ...form, supportsFunctionCall: e.target.checked })} /> 支持工具调用（智能体执行任务必需）</label>

@@ -1251,6 +1251,9 @@ body.light .badge.wait { background: rgba(217, 144, 0, .12); color: #a66a00; }
 .page-fixed .fixed-col { max-width: 1280px; width: 100%; margin: 0 auto; flex: 1; min-height: 0;
   display: flex; flex-direction: column; }
 .fixed-panels { flex: 1; min-height: 0; align-items: stretch; }
+/* 固定分栏的卡片必须可收缩：grid item 默认 min-width:auto，左栏长 URL / 长密钥会把 min-content 撑宽，
+   让 1fr 列溢出容器，右侧编辑表单被容器 overflow:hidden 裁掉一半 */
+.fixed-panels > .panel { min-width: 0; }
 .panel { display: flex; flex-direction: column; min-height: 0; }
 .panel-search { margin-bottom: 8px; flex: none; }
 .panel-search .input { padding: 6px 9px; font-size: 12.5px; }
@@ -1304,14 +1307,10 @@ body.light .badge.wait { background: rgba(217, 144, 0, .12); color: #a66a00; }
 .tpl-card { text-align: left; cursor: pointer; border: 1px solid var(--line-soft); }
 .tpl-card:hover { border-color: var(--accent); background: var(--accent-soft); }
 
-/* ---- 连接器卡片化 ---- */
-.conn-grid { grid-template-columns: 1fr 340px; }
+/* ---- 连接器列表（列表行改版，样式定义见文件末尾 list-row 段） ---- */
+.conn-grid { grid-template-columns: minmax(0, 1fr) 340px; }
 .catalog-row { margin-bottom: 10px; flex-wrap: wrap; }
-.conn-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
-.conn-card { border: 1px solid var(--line-soft); border-radius: var(--r-lg); background: var(--fill-1);
-  padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; }
-.conn-card:hover { border-color: var(--line); background: var(--fill-2); }
-.conn-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conn-cards { display: flex; flex-direction: column; gap: 6px; }
 .prov-ic { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px;
   border-radius: 5px; font-size: 11px; font-weight: 700; color: #fff; margin-right: 6px; vertical-align: -4px;
   background: var(--surface-3); }
@@ -1680,4 +1679,45 @@ body.light .ft-icon.ft-diagram { color: #7f4fd8; }
 .tools-result-audio { width: 100%; }
 .tools-result-link { font-size: 12.5px; color: var(--link); word-break: break-all; }
 .tools-result-link:hover { text-decoration: underline; }
+
+/* ============================== 产品列表行（对齐 WorkBuddy 连接器 / 技能列表设计） ============================== */
+/* 一行一个条目：左图标徽标 + 标题/描述 + 右侧轻量操作。
+   图标收敛到 12~15px，弱化按钮边框，信息层级以标题/描述为主。 */
+.list-row { position: relative; display: flex; align-items: center; gap: 10px; min-width: 0;
+  padding: 9px 10px; border-radius: var(--r); background: var(--fill-1);
+  border: 1px solid transparent; transition: background var(--t), border-color var(--t); }
+.list-row + .list-row { margin-top: 6px; }
+.list-row:hover { background: var(--fill-2); border-color: var(--line-soft); }
+.list-row-ic { position: relative; width: 30px; height: 30px; flex: none; border-radius: 9px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--accent-soft); color: var(--accent); }
+.list-row-ic.blue { background: var(--link-soft); color: var(--link); }
+.list-row-ic.green { background: var(--green-soft); color: var(--green); }
+.list-row-ic.purple { background: var(--purple-soft); color: var(--purple); }
+.list-row-ic > svg { width: 15px; height: 15px; }
+/* 状态点退成图标角标：不再占行内空间 */
+.list-row-ic .dot { position: absolute; right: -2px; bottom: -2px; width: 8px; height: 8px;
+  margin: 0; box-shadow: none; border: 2px solid var(--panel); }
+.list-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.list-row-head { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.list-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 13.5px; font-weight: 600; color: var(--text); line-height: 1.45; }
+.list-row-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--text-faint); line-height: 1.5; }
+.list-row-actions { flex: none; display: flex; align-items: center; gap: 1px; margin-left: 6px; }
+.list-row .badge { display: inline-flex; align-items: center; gap: 3px; flex: none;
+  font-size: 11px; line-height: 1.5; padding: 1px 6px; border-radius: 5px; }
+.list-row .icon-btn { width: 26px; height: 26px; padding: 0; color: var(--text-faint); opacity: .7; }
+.list-row:hover .icon-btn { opacity: 1; }
+.list-row .icon-btn:hover { background: var(--fill-3); color: var(--text); opacity: 1; }
+.list-row .icon-btn.danger:hover { background: var(--red-soft); color: var(--red); }
+/* 紧凑文字按钮（列表行内主操作）：无边框，hover 才上底色 */
+.btn.xs { flex: none; min-height: 24px; padding: 3px 8px; font-size: 12px; border-radius: 7px; gap: 4px; }
+.btn.xs svg { width: 12px; height: 12px; }
+.list-row .btn.ghost.xs { color: var(--text-dim); }
+.list-row .btn.ghost.xs:hover { background: var(--fill-3); color: var(--text); }
+/* 模型列表行：操作按钮收拢并可换行，窄列时不会把右栏面板挤出去 */
+.model-row-actions { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+/* 模型列表密钥明文徽章：长密钥可折行，不撑破列表列宽 */
+.key-badge { display: inline-block; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
 

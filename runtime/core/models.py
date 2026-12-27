@@ -24,18 +24,22 @@ def _mask(key: str) -> str:
 
 
 def _model_view(r: dict) -> dict:
-    """模型行 → 前端形状：camelCase 字段 + 脱敏密钥（api_key 原文不下发）。
+    """模型行 → 前端形状：camelCase 字段 + 密钥明文（apiKey）。
 
-    编辑表单靠 modelName / baseUrl 回填；此前直接返回库列名 model_name / base_url，
-    前端读不到，点「编辑」后配置就全是空的。
+    编辑表单靠 modelName / baseUrl / apiKey 回填；此前直接返回库列名 model_name /
+    base_url 且只下发脱敏掩码，点「编辑」后配置全是空的、密钥也看不到。密钥存在本机
+    SQLite，列表与编辑表单都按明文回显（云端授权模型凭据不经过这里）；apiKeyMasked
+    保留给旧调用方兼容。
     """
+    key = r.get("api_key") or ""
     return {
         "id": r.get("id"),
         "name": r.get("name") or "",
         "provider": r.get("provider") or "",
         "modelName": r.get("model_name") or "",
         "baseUrl": r.get("base_url") or "",
-        "apiKeyMasked": _mask(r.get("api_key") or ""),
+        "apiKey": key,
+        "apiKeyMasked": _mask(key),
         "supportsFunctionCall": bool(r.get("supports_function_call")),
         "supportsAudio": bool(r.get("supports_audio")),
         "status": bool(r.get("status")),

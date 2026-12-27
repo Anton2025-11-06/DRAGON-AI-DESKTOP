@@ -384,21 +384,31 @@ export default function SkillsView() {
           </div>
           <div className="panel-scroll">
             {lf.length === 0 && <div className="muted small" style={{ textAlign: 'center', padding: 14 }}>
-              <div style={{ opacity: .55, marginBottom: 4 }}><Bot size={22} /></div>
+              <div style={{ opacity: .55, marginBottom: 4 }}><Bot size={18} /></div>
               {lq ? `没有匹配「${lq}」的技能` : '暂无本地技能：新建、上传 zip 或从云端下载'}
             </div>}
             {lf.map((s) => (
-              <div className="option-row" key={s.id}>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 600 }}>{s.name} <span className="badge mono">{s.code}</span></div>
-                  <div className="small faint clamp2" title={s.description}>{s.description}</div>
-                  {s.cloud_id && <div className="small" style={{ color: 'var(--green)' }}><Check size={11} /> 已关联云端 #{s.cloud_id}</div>}
+              <div className="list-row" key={s.id}>
+                <span className="list-row-ic"><Blocks size={15} /></span>
+                <div className="list-row-main">
+                  <div className="list-row-head">
+                    <span className="list-row-title" title={s.name}>{s.name}</span>
+                    <span className="badge mono">{s.code}</span>
+                    {s.cloud_id && (
+                      <span className="badge ok" title={`已关联云端 #${s.cloud_id}`}>
+                        <Check size={10} /> 云端 #{s.cloud_id}
+                      </span>
+                    )}
+                  </div>
+                  <div className="list-row-sub" title={s.description}>{s.description || '暂无描述'}</div>
                 </div>
-                <button className="icon-btn" title="编辑技能文件" onClick={() => { void openEdit(s); }}><Pencil size={13} /></button>
-                <button className="btn sm" disabled={busy === `push-${s.id}`} onClick={() => push(s.id)} title="同步到云端技能仓库">
-                  <UploadCloud size={13} /> 同步
-                </button>
-                <button className="icon-btn" title="删除" onClick={() => remove(s.id)}><Trash2 size={13} /></button>
+                <div className="list-row-actions">
+                  <button className="btn ghost xs" disabled={busy === `push-${s.id}`} onClick={() => push(s.id)} title="同步到云端技能仓库">
+                    {busy === `push-${s.id}` ? <Loader2 size={12} className="spin" /> : <UploadCloud size={12} />} 同步
+                  </button>
+                  <button className="icon-btn" title="编辑技能文件" onClick={() => { void openEdit(s); }}><Pencil size={14} /></button>
+                  <button className="icon-btn danger" title="删除" onClick={() => remove(s.id)}><Trash2 size={14} /></button>
+                </div>
               </div>
             ))}
           </div>
@@ -417,19 +427,25 @@ export default function SkillsView() {
           </div>
           <div className="panel-scroll">
             {cf.length === 0 && <div className="muted small" style={{ textAlign: 'center', padding: 14 }}>
-              <div style={{ opacity: .55, marginBottom: 4 }}><Cloud size={22} /></div>
+              <div style={{ opacity: .55, marginBottom: 4 }}><Cloud size={18} /></div>
               {cq ? `没有匹配「${cq}」的技能` : '未获取到云端技能：确认已登录云端账号'}
             </div>}
             {cf.map((s) => (
-              <div className="option-row" key={s.id}>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 600 }}>{s.name} <span className="badge">#{s.cloud_id || s.id}</span></div>
-                  <div className="small faint clamp2" title={s.description || s.raw?.description}>{s.description || s.raw?.description}</div>
+              <div className="list-row" key={s.id}>
+                <span className="list-row-ic blue"><Cloud size={15} /></span>
+                <div className="list-row-main">
+                  <div className="list-row-head">
+                    <span className="list-row-title" title={s.name}>{s.name}</span>
+                    <span className="badge">#{s.cloud_id || s.id}</span>
+                  </div>
+                  <div className="list-row-sub" title={s.description || s.raw?.description}>{s.description || s.raw?.description || '暂无描述'}</div>
                 </div>
-                <button className="btn sm" disabled={busy === `pull-${s.cloud_id || s.id}`}
-                  onClick={() => pull(s.cloud_id || s.id)}>
-                  <Download size={13} /> 安装到本地
-                </button>
+                <div className="list-row-actions">
+                  <button className="btn ghost xs" disabled={busy === `pull-${s.cloud_id || s.id}`}
+                    onClick={() => pull(s.cloud_id || s.id)}>
+                    {busy === `pull-${s.cloud_id || s.id}` ? <Loader2 size={12} className="spin" /> : <Download size={12} />} 安装到本地
+                  </button>
+                </div>
               </div>
             ))}
           </div>
