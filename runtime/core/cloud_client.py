@@ -24,11 +24,14 @@ AUTH_MISSING_MESSAGE = "尚未登录云端账号，请先到「设置与账号�
 
 class CloudError(Exception):
     def __init__(self, message: str = "", *, status: Optional[int] = None,
-                 auth_expired: bool = False):
+                 auth_expired: bool = False, code: Optional[int] = None):
         super().__init__(message)
         self.status = status
         # True：手上有 token 但云端判定已失效（过期/被踢），本地 token 已被清掉
         self.auth_expired = auth_expired
+        # ApiResponse.code：云端错误一律 HTTP 200，业务码只体现在 body.code；
+        # call-tool 的工具 isError 回 500，要能和 400 的认证/业务错误区分开
+        self.code = code
 
 
 def jwt_exp(token: str) -> Optional[int]:
@@ -116,7 +119,8 @@ class CloudClient:
             return {"raw": resp.text}
         if isinstance(body, dict) and "code" in body:
             if int(body.get("code", 0)) != 200:
-                raise CloudError(str(body.get("message") or "云端请求失败"))
+                raise CloudError(str(body.get("message") or "云端请求失败"),
+                                 code=int(body.get("code", 0)) or None)
             return body.get("data")
         return body
 
@@ -242,11 +246,27 @@ class CloudClient:
     # ==================== 技能仓库 ====================
 
     async def skills_page(self, current: int = 1, size: int = 100) -> list[dict]:
-        data = await self._request("GET", "/workflow/skills/page",
-                                   params={"current": current, "size": size})
-        if isinstance(data, dict):
-            return data.get("records") or data.get("items") or []
-        return data or []
+        """云端技能仓库全量列表。
+
+        /workflow/skills/page 是分页口（缺省 size=10）：只看第一页会漏掉一页之外的
+        技能，按 total 翻页拉全（单页上限 100，最多 50 页封顶防云端异常死循环）。
+        """
+        rows: list[dict] = []
+        page = max(1, _int(current, 1))
+        size = min(100, max(1, _int(size, 100)))
+        for _ in range(50):
+            data = await self._request("GET", "/workflow/skills/page",
+                                       params={"current": page, "size": size})
+            if not isinstance(data, dict):
+                rows.extend(data or [])
+                break
+            batch = data.get("records") or data.get("items") or []
+            rows.extend(batch)
+            total = _int(data.get("total"), 0)
+            if len(batch) < size or (total and len(rows) >= total):
+                break
+            page += 1
+        return rows
 
     async def skill_download(self, skill_id: int) -> bytes:
         url = self.base_url + f"/api/workflow/skills/{skill_id}/download"
@@ -313,6 +333,79 @@ class CloudClient:
         if isinstance(data, list):
             return data
         return (data or {}).get("items") or []
+
+    # ---- 云端 MCP 连接器（管理接口 / 认证代理 / 工具调用）----
+
+    async def mcp_connectors_page(self, current: int = 1, size: int = 200) -> list[dict]:
+        """云端 MCP 连接全量清单（管理页口径）：含 url / authType / authScope / authConfig 等完整字段。
+
+        options("mcp") 只是给下拉用的摘要（没有 url / authConfig），同步云端必须走这个分页口。
+        """
+        data = await self._request("POST", "/workflow/mcp-server/page",
+                                   json={"current": max(1, _int(current, 1)),
+                                         "size": min(200, max(1, _int(size, 200)))})
+        if isinstance(data, dict):
+            rows = data.get("records") or data.get("items") or []
+        else:
+            rows = data or []
+        return [r for r in rows if isinstance(r, dict)]
+
+    async def mcp_server_create(self, body: dict) -> Any:
+        return await self._request("POST", "/workflow/mcp-server/create", json=body)
+
+    async def mcp_server_modify(self, mcp_id: int, body: dict) -> Any:
+        return await self._request("PUT", f"/workflow/mcp-server/{int(mcp_id)}/modify", json=body)
+
+    async def mcp_server_test_params(self, body: dict) -> dict:
+        return await self._request("POST", "/workflow/mcp-server/test-params", json=body,
+                                   timeout=30.0) or {}
+
+    async def mcp_server_test_by_id(self, mcp_id: int) -> dict:
+        return await self._request("POST", f"/workflow/mcp-server/{int(mcp_id)}/test-connection",
+                                   timeout=30.0) or {}
+
+    async def mcp_tools(self, mcp_id: int) -> list[dict]:
+        data = await self._request("GET", f"/workflow/mcp-server/{int(mcp_id)}/tools",
+                                   timeout=60.0)
+        return [t for t in data if isinstance(t, dict)] if isinstance(data, list) else []
+
+    async def mcp_call_tool(self, mcp_id: int, tool_name: str,
+                            arguments: Optional[dict] = None) -> dict:
+        """云端代理调用 MCP 工具；isError 时云端回 code=500（CloudError.code=500，message=错误内容）。"""
+        return await self._request("POST", f"/workflow/mcp-server/{int(mcp_id)}/call-tool",
+                                   json={"tool_name": str(tool_name),
+                                         "arguments": dict(arguments or {})},
+                                   timeout=120.0) or {}
+
+    def mcp_oauth_callback(self) -> str:
+        return self.base_url + "/api/workflow/mcp-auth/oauth/callback"
+
+    async def mcp_auth_status(self, mcp_id: int) -> dict:
+        return await self._request("GET", f"/workflow/mcp-auth/{int(mcp_id)}/status") or {}
+
+    async def mcp_auth_connect(self, mcp_id: int, redirect_uri: str = "") -> dict:
+        """发起现场认证（分派 STATIC/OAUTH/DEVICE/NONE）；必须显式给回跳地址。"""
+        return await self._request("POST", f"/workflow/mcp-auth/{int(mcp_id)}/connect",
+                                   json={"redirect_uri": redirect_uri or self.mcp_oauth_callback()},
+                                   timeout=60.0) or {}
+
+    async def mcp_auth_poll(self, mcp_id: int) -> dict:
+        return await self._request("POST", f"/workflow/mcp-auth/{int(mcp_id)}/poll",
+                                   timeout=60.0) or {}
+
+    async def mcp_auth_values(self, mcp_id: int, values: dict) -> dict:
+        return await self._request("POST", f"/workflow/mcp-auth/{int(mcp_id)}/values",
+                                   json={"values": values or {}}) or {}
+
+    async def mcp_auth_revoke(self, mcp_id: int) -> Any:
+        return await self._request("DELETE", f"/workflow/mcp-auth/{int(mcp_id)}")
+
+    async def mcp_auth_discover(self, url: str, auth_type: str,
+                                auth_config: Optional[dict] = None) -> dict:
+        return await self._request("POST", "/workflow/mcp-auth/discover",
+                                   json={"url": url or "", "auth_type": auth_type or "OAUTH",
+                                         "auth_config": auth_config or {}},
+                                   timeout=30.0) or {}
 
     # ---- CLI 托管认证（第 5 类连接器）----
     # 登录命令只能跑在云端 service_harness 的沙箱里（/api/workflow/mcp-auth 那边没沙箱会直接拒），

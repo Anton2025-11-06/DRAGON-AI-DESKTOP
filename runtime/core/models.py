@@ -15,23 +15,41 @@ PROVIDERS = ("openai", "dashscope", "zhipu", "deepseek", "moonshot", "ollama", "
 _OPENAI_COMPATIBLE = ("openai", "zhipu", "deepseek", "moonshot", "ollama", "custom")
 
 
-def list_models(enabled_only: bool = False) -> list[dict]:
-    sql = "SELECT * FROM local_models"
-    if enabled_only:
-        sql += " WHERE status=1 AND supports_function_call=1"
-    rows = db.query(sql + " ORDER BY id DESC")
-    return [{**r, "apiKeyMasked": _mask(r.get("api_key") or ""),
-             "status": bool(r["status"]),
-             "supportsFunctionCall": bool(r["supports_function_call"]),
-             "supportsAudio": bool(r.get("supports_audio"))} for r in rows]
-
-
 def _mask(key: str) -> str:
     if not key:
         return ""
     if len(key) <= 8:
         return "****"
     return key[:4] + "****" + key[-4:]
+
+
+def _model_view(r: dict) -> dict:
+    """模型行 → 前端形状：camelCase 字段 + 脱敏密钥（api_key 原文不下发）。
+
+    编辑表单靠 modelName / baseUrl 回填；此前直接返回库列名 model_name / base_url，
+    前端读不到，点「编辑」后配置就全是空的。
+    """
+    return {
+        "id": r.get("id"),
+        "name": r.get("name") or "",
+        "provider": r.get("provider") or "",
+        "modelName": r.get("model_name") or "",
+        "baseUrl": r.get("base_url") or "",
+        "apiKeyMasked": _mask(r.get("api_key") or ""),
+        "supportsFunctionCall": bool(r.get("supports_function_call")),
+        "supportsAudio": bool(r.get("supports_audio")),
+        "status": bool(r.get("status")),
+        "created_at": r.get("created_at"),
+        "updated_at": r.get("updated_at"),
+    }
+
+
+def list_models(enabled_only: bool = False) -> list[dict]:
+    sql = "SELECT * FROM local_models"
+    if enabled_only:
+        sql += " WHERE status=1 AND supports_function_call=1"
+    rows = db.query(sql + " ORDER BY id DESC")
+    return [_model_view(r) for r in rows]
 
 
 def get_model(model_id: int) -> Optional[dict]:
@@ -69,13 +87,13 @@ def save_model(payload: dict) -> dict:
                    "updated_at=? WHERE id=?",
                    (name, provider, model_name, base_url, api_key, supports, audio,
                     status, ts, mid))
-        return get_model(int(mid))
+        return _model_view(get_model(int(mid)))
     new_id = db.execute("INSERT INTO local_models(name,provider,model_name,base_url,api_key,"
                         "supports_function_call,supports_audio,status,created_at,updated_at)"
                         " VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (name, provider, model_name, base_url, api_key,
                          supports, audio, status, ts, ts))
-    return get_model(new_id)
+    return _model_view(get_model(new_id))
 
 
 def delete_model(model_id: int) -> bool:

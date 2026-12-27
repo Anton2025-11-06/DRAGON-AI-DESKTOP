@@ -15,9 +15,11 @@ runner._build_mounted 把它展开成 computer_use_* 工具组（不走上游 MC
 - 历史截图由 PruneOldScreenshots 中间件在每轮推理前裁剪，上下文只留最新一张。
 
 控制状态机（供 Electron 屏幕顶部提示与 ESC 全局热键使用）：
-- 操控类工具（非只读）真正执行前 begin(turn_id, action) 登记、动作结束（成功/失败/
-  取消）立刻 end_action(turn_id) 撤掉：屏顶「正在操作」提示只在操控动作执行期间出现，
-  模型思考/输字/自动截图等间隙不显示；runner 轮次收尾再调 end_control 兜底。
+- 操控类工具（非只读）真正执行前 begin(turn_id, action) 登记；动作结束（成功/失败/
+  取消）调 end_action(turn_id)，本轮活跃态再保留最短可见时长 ACTION_MIN_SHOW_S 后
+  自动过期：单个动作通常只有几十毫秒，Electron 300ms 轮询否则几乎采不到提示、或
+  采到一拍就收起；同轮下一个动作 begin 会刷新活跃态，提示保持连续。模型思考/输字
+  等间隙到期后自动不显示；runner 轮次收尾再调 end_control 立即兜底清掉。
 - cancel() 把当前活跃轮次全部标记取消并清空活跃态；操作内部的长循环（拖拽/滚动/
   长文本输入等）检查取消标记尽快收手，路由层再把对应 turn 置为 INTERRUPTING。
 - turn_id 每轮唯一、不复用，所以取消标记不随 end_control 清掉，避免「已取消」
@@ -56,8 +58,15 @@ OVERLAY_TEXT = "DRAGON-AI正在操作，ESC取消"
 # 活跃轮次在该时长内无工具调用即视为孤儿（runner 异常退出等），自动清理
 IDLE_TIMEOUT = 300.0
 
-# 动作后自动截图：Electron 每 300ms 轮询一次 /computer-use/status，end_action 之后
-# 屏顶提示最多再停留约 300ms 才隐藏；观察截图至少等到过了这个宽限，避免绿字被截进图
+# 屏顶提示最短可见时长：单个动作往往只有几十毫秒（点击/按键），Electron 每 300ms
+# 轮询一次 /computer-use/status，动作一结束就撤掉活跃态会导致提示几乎采不到，偶尔
+# 采到也是瞬间弹出就消失。end_action 后活跃态再保留这段时长（hold）才过期；轮次
+# 收尾（end_control）与 ESC 取消（cancel）仍立即清空，不拖延。
+ACTION_MIN_SHOW_S = 1.2
+
+# 动作后自动截图：等待界面初步稳定的宽限。hold 期间屏顶提示本身仍在显示，但 Electron
+# 提示窗开了内容保护（setContentProtection → WDA_EXCLUDEFROMCAPTURE，Win10 2004+），
+# 截屏里被排除、不会截到绿字；再配合 _grab_settled 的稳定性判定拿到稳定画面。
 OBSERVE_GRACE_S = 0.4
 OBSERVE_SETTLE_INTERVAL_S = 0.06
 OBSERVE_SETTLE_DEADLINE_S = 0.9
@@ -77,7 +86,7 @@ class ComputerUseCancelled(Exception):
 
 
 _state_lock = threading.Lock()
-# turn_id → {startedAt, lastActive, updatedAt, action}
+# turn_id → {startedAt, lastActive, updatedAt, action, holdUntil?}
 _active: dict[str, dict] = {}
 # turn_id → 取消时刻：轮次唯一，保留到过期清理，保证在途后台线程也能读到取消
 _cancelled: dict[str, float] = {}
@@ -94,6 +103,7 @@ def begin(turn_id: str, action: str) -> None:
         if rec is None:
             rec = {"startedAt": now}
             _active[turn_id] = rec
+        rec.pop("holdUntil", None)
         rec["lastActive"] = now
         rec["updatedAt"] = now
         rec["action"] = action
@@ -110,15 +120,22 @@ def _check_cancel(turn_id: str) -> None:
 
 
 def end_action(turn_id: str) -> None:
-    """单个操控动作执行结束：立即撤掉本轮活跃态（屏顶提示只在真正操控期间显示）。
+    """单个操控动作执行结束：保留最短可见时长（hold）后再收起屏顶提示。
 
-    动作返回后模型还在思考/输出，那不属于「正在操作」；同轮下一个工具调用会重新
-    begin。已取消的轮次由 cancel() 提前清空，这里的 pop 只是幂等兜底。
+    动作本身常常只有几十毫秒，Electron 300ms 轮询几乎采不到，所以这里不立刻撤销
+    活跃态，而是记一个 holdUntil 由 _cleanup_expired 到期回收；同轮下一个动作 begin
+    会清掉 hold 继续显示。已被取消（cancel）或轮次收尾（end_control）清掉的轮次这里
+    查不到记录，什么都不做（幂等）。
     """
     if not turn_id:
         return
+    now = time.time()
     with _state_lock:
-        _active.pop(turn_id, None)
+        rec = _active.get(turn_id)
+        if rec is None:
+            return
+        rec["holdUntil"] = now + ACTION_MIN_SHOW_S
+        rec["updatedAt"] = now
 
 
 def end_control(turn_id: str) -> None:
@@ -142,6 +159,12 @@ def cancel() -> list[str]:
 
 def _cleanup_expired(now: float) -> None:
     for tid, rec in list(_active.items()):
+        hold_until = rec.get("holdUntil")
+        if hold_until is not None:
+            # 动作已结束：最短可见时长到期就收起
+            if now >= float(hold_until):
+                _active.pop(tid, None)
+            continue
         if now - float(rec.get("lastActive") or 0) > IDLE_TIMEOUT:
             _active.pop(tid, None)
     for tid, ts in list(_cancelled.items()):
@@ -823,9 +846,10 @@ def _act_screenshot(turn_id: str = "", window: Any = None,
 
 def _act_observe(turn_id: str = "", window: Any = None,
                  max_width: int = 1400, grid: bool = True) -> dict:
-    """动作后的自动观察：等过屏顶提示收起宽限 + 等界面稳定后截一张最新图。
+    """动作后的自动观察：等界面初步稳定后截一张最新图（至少等 min_wait 宽限）。
 
-    这只读屏不操控、不重新 begin，所以屏顶提示不会因为自动截图又亮起来。
+    只读屏不操控、不重新 begin；动作结束后提示条处于 hold 期间也照常截屏——提示窗
+    开了内容保护（setContentProtection），截屏里不会出现绿字。
     """
     return _capture(turn_id, window=window, max_width=max_width, grid=grid,
                     settle=True, min_wait=OBSERVE_GRACE_S)

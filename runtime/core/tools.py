@@ -224,18 +224,22 @@ class RemoteMCPTool(ToolBase):
     is_state_injected = False
     is_external_tool = False
 
-    def __init__(self, name: str, description: str, schema: dict, invoke):
+    def __init__(self, name: str, description: str, schema: dict, invoke,
+                 strip_purpose: bool = True):
         self.name = name
         self.description = description or name
         self.input_schema = schema or {"type": "object", "properties": {}}
         self._invoke = invoke
+        # 远端工具自己声明了 purpose 参数时不能剥，否则入参对不上（与云端 mcp_tools 同口径）
+        self._strip_purpose = strip_purpose
 
     async def check_permissions(self, tool_input, context):
         return PermissionDecision(behavior=PermissionBehavior.ALLOW,
                                   message="MCP 连接器工具")
 
     async def call(self, **kwargs):
-        kwargs.pop("purpose", None)
+        if self._strip_purpose:
+            kwargs.pop("purpose", None)
         try:
             result = await self._invoke(self.name, kwargs)
             return ToolChunk(content=[TextBlock(text=str(result))],

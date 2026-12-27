@@ -567,13 +567,13 @@ def main() -> None:
             chunk_obs = asyncio.run(click_tool.call(x=640, y=360, purpose="点按钮"))
             obs_blocks = list(chunk_obs.content)
             obs_payload = json.loads(obs_blocks[0].text)
-            check("D7 动作成功后自动附带观察截图（点击期间 active，观察阶段 inactive）",
+            check("D7 动作成功后自动附带观察截图（点击期间 active，结束后最短可见 hold 内仍 active）",
                   obs_payload.get("ok") is True and obs_payload.get("screenX") == 640
                   and obs_payload.get("screenY") == 360
                   and (obs_payload.get("screenshot") or {}).get("gridStep") == 200
                   and d7.get("observe_kwargs") == {"window": None}
                   and (d7.get("click_started_snap") or {}).get("active") is True
-                  and (d7.get("observe_snap") or {}).get("active") is False
+                  and (d7.get("observe_snap") or {}).get("active") is True
                   and len(obs_blocks) == 2 and obs_blocks[1].type == "data"
                   and getattr(getattr(obs_blocks[1], "source", None), "media_type", "") == "image/png"
                   and getattr(obs_blocks[1].source, "data", "") == "aW1nYg=="
@@ -581,6 +581,13 @@ def main() -> None:
                   f"payload={obs_blocks[0].text[:100]} observe={d7.get('observe_kwargs')} "
                   f"act={d7.get('click_started_snap', {}).get('active')} "
                   f"obs={d7.get('observe_snap', {}).get('active')}")
+
+            time.sleep(computer_use.ACTION_MIN_SHOW_S + 0.15)
+            hold_after = computer_use.snapshot()
+            check("D7a 动作结束后的最短可见时长（hold）到期自动收起活跃态",
+                  hold_after.get("active") is False
+                  and "unit-obs" not in (hold_after.get("turnIds") or []),
+                  str(hold_after))
 
             d7_next = {"n": 0}
 

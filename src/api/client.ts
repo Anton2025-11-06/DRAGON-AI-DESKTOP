@@ -647,7 +647,8 @@ export const api = {
   optimizeSkill: (content: string) => request<{ content: string; modelName: string }>(
     '/skills/optimize', { method: 'POST', body: { content }, timeout: 120000 }),
   pushSkill: (id: number) => request(`/skills/${id}/sync-cloud`, { method: 'POST' }),
-  cloudSkills: (refresh = false) => request<{ items: any[] }>(`/skills/cloud?refresh=${refresh}`),
+  cloudSkills: (refresh = false) => request<{ items: any[]; syncedAt?: string; refreshed?: boolean }>(
+    `/skills/cloud?refresh=${refresh}`),
   pullSkill: (cloudId: number) => request(`/skills/cloud/${cloudId}/download`, { method: 'POST' }),
 
   // knowledge
@@ -693,6 +694,40 @@ export const api = {
     request<any>(`/connectors/${id}/cli-poll`, { method: 'POST', body, timeout: 30000 }),
   cliLogout: (id: number, body: { sessionId?: string } = {}) =>
     request<any>(`/connectors/${id}/cli-logout`, { method: 'POST', body, timeout: 30000 }),
+  // MCP 连接器：测试连接（表单参数/已保存）、保存并同步到云端、5 种认证代理
+  /** 按表单当前参数测一次（未保存也能测；STATIC 可带本次 authValues） */
+  testConnector: (body: any) =>
+    request<any>('/connectors/test', { method: 'POST', body, timeout: 45000 }),
+  /** 按已保存的连接测一次（云端连接先走云端，本地连接本地直连） */
+  testSavedConnector: (id: number) =>
+    request<any>(`/connectors/${id}/test`, { method: 'POST', timeout: 45000 }),
+  /** 已保存连接的工具清单（本身就是一次真握手：初始化 + tools/list，含耗时） */
+  connectorTools: (id: number) =>
+    request<{ items: any[]; total: number; responseTime?: number }>(
+      `/connectors/${id}/tools`, { timeout: 60000 }),
+  /** 调用连接器的一个工具（云端连接走云端 call-tool，本地连接本地直连） */
+  callConnectorTool: (id: number, toolName: string, args: Record<string, any>) =>
+    request<any>(`/connectors/${id}/call-tool`,
+      { method: 'POST', body: { toolName, arguments: args }, timeout: 150000 }),
+  /** 把本地连接器保存到云端（无 cloudId 走 create，有走 modify） */
+  pushConnector: (id: number) =>
+    request<{ cloudId: number }>(`/connectors/${id}/push-cloud`, { method: 'POST', timeout: 60000 }),
+  /** 按连接声明的认证方式发起现场认证（STATIC 回字段声明 / OAUTH 回授权链接 / DEVICE 回设备码） */
+  authConnect: (id: number, body: { redirectUri?: string } = {}) =>
+    request<any>(`/connectors/${id}/auth-connect`, { method: 'POST', body, timeout: 60000 }),
+  authStatus: (id: number) =>
+    request<any>(`/connectors/${id}/auth-status`, { timeout: 30000 }),
+  authPoll: (id: number) =>
+    request<any>(`/connectors/${id}/auth-poll`, { method: 'POST', timeout: 60000 }),
+  /** 保存静态凭证取值（SHARED 写连接配置、USER 写本人凭证） */
+  authValues: (id: number, values: Record<string, string>) =>
+    request<any>(`/connectors/${id}/auth-values`, { method: 'POST', body: { values } }),
+  /** 断开认证（清本人凭证；云端连接走云端 revoke） */
+  authLogout: (id: number) =>
+    request<any>(`/connectors/${id}/auth-logout`, { method: 'POST', timeout: 30000 }),
+  /** 保存前探授权服务器端点（OAuth / 设备码表单用） */
+  discoverConnectorAuth: (body: { url?: string; authType?: string; authConfig?: any }) =>
+    request<any>('/connectors/auth-discover', { method: 'POST', body, timeout: 40000 }),
 
   // workspace
   runtimeInfo: () => request<any>('/workspace/info'),

@@ -54,6 +54,9 @@ export default function SkillsView() {
   const [form, setForm] = useState({ code: '', name: '', description: '', content: '' });
   const [showForm, setShowForm] = useState(false);
   const [busy, setBusy] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  // 最近一次与云端技能仓库对齐的时间（后端 synced_at）
+  const [syncedAt, setSyncedAt] = useState('');
   const [lq, setLq] = useState('');
   const [cq, setCq] = useState('');
   // 编辑抽屉：技能目录整棵树（SKILL.md 之外还有 scripts/、references/ 等文件）
@@ -70,9 +73,23 @@ export default function SkillsView() {
       const [l, c] = await Promise.all([api.localSkills(), api.cloudSkills(refreshCloud)]);
       setLocal(l.items || []);
       setCloud(c.items || []);
+      if (c.syncedAt) setSyncedAt(c.syncedAt);
     } catch (e: any) { notify(`加载技能失败：${e.message}`); }
   };
   useEffect(() => { load(); }, []);
+
+  /** 刷新云端技能仓库：真拉云端（全量对齐缓存），带加载态与成功/失败反馈 */
+  const refreshCloud = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const c = await api.cloudSkills(true);
+      setCloud(c.items || []);
+      setSyncedAt(c.syncedAt || '');
+      notify(`云端技能仓库已刷新（${(c.items || []).length} 个）`);
+    } catch (e: any) { notify(`刷新云端失败：${e.message}`); }
+    finally { setRefreshing(false); }
+  };
 
   const create = async () => {
     if (!form.code.trim() || !form.name.trim()) { notify('请填写技能标识与名称'); return; }
@@ -328,7 +345,11 @@ export default function SkillsView() {
           <button className="btn" onClick={() => zipRef.current?.click()}><Upload size={14} /> 上传 zip 包</button>
           <input ref={zipRef} type="file" accept=".zip" hidden
             onChange={(e) => { void uploadZip(e.target.files?.[0]); }} />
-          <button className="btn" onClick={() => load(true)}><RefreshCw size={14} /> 刷新云端</button>
+          <button className="btn" disabled={refreshing} onClick={() => { void refreshCloud(); }}
+            title="重新拉取云端技能仓库（云端新增/修改/删除同步到本地缓存）">
+            {refreshing ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
+            {refreshing ? '刷新中…' : '刷新云端'}
+          </button>
           <button className="btn primary" onClick={() => setShowForm(!showForm)}><Plus size={14} /> 新建技能</button>
         </div>
       </div>
@@ -385,7 +406,10 @@ export default function SkillsView() {
         <div className="card panel">
           <div className="row-between" style={{ marginBottom: 10 }}>
             <strong><span className="mgr-icon blue"><Cloud size={14} /></span> 云端技能</strong>
-            <span className="badge cloud">{cf.length}</span>
+            <span className="row">
+              {syncedAt && <span className="small faint" title={`最近同步云端时间：${syncedAt}`}>同步于 {syncedAt.slice(5, 16)}</span>}
+              <span className="badge cloud">{cf.length}</span>
+            </span>
           </div>
           <div className="row panel-search">
             <Search size={13} className="faint" />

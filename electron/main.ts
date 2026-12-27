@@ -695,16 +695,21 @@ function openStandaloneArtifact(payload: { path?: string; name?: string }):
  * sidecar 的 /computer-use/status 在执行 computer_use_* 工具期间为 active；主进程
  * 轮询它，active 时在主屏顶部居中显示一个透明、置顶、不可聚焦、点击穿透的提示窗
  * （绿色大字「DRAGON-AI正在操作，ESC取消」），同时注册全局 ESC 热键，按下即 POST
- * /computer-use/cancel 取消当前操控。文案与 runtime/core/computer_use.py 的 OVERLAY_TEXT 一致。
+ * /computer-use/cancel 取消当前操控。提示窗开了内容保护（setContentProtection），
+ * 动作后自动观察的截图不会把提示条截进去。文案与 runtime/core/computer_use.py 的
+ * OVERLAY_TEXT 一致。
  */
 const COMPUTER_USE_WIN_W = 680;
 const COMPUTER_USE_WIN_H = 84;
 const COMPUTER_USE_POLL_MS = 300;
+// 轮询给 sidecar 留的容错：单次超时/抖动不立刻收提示，连续失败这么多拍才认为失联
+const COMPUTER_USE_POLL_MAX_FAILS = 2;
 let computerUseWin: BrowserWindow | null = null;
 let computerUseTimer: NodeJS.Timeout | null = null;
 let computerUseEscRegistered = false;
 let computerUseActive = false;
 let computerUsePolling = false;
+let computerUsePollErrors = 0;
 
 function computerUseOverlayHtml(): string {
   return `<!doctype html><html><head><meta charset="utf-8"><style>
@@ -752,6 +757,10 @@ function ensureComputerUseOverlay(): BrowserWindow | null {
   win.setIgnoreMouseEvents(true, { forward: true });
   try { win.setAlwaysOnTop(true, 'screen-saver'); } catch { /* 平台不支持级别则用默认置顶 */ }
   try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* 非 macOS 可能不支持 */ }
+  // 内容保护：动作结束后提示条还会保留最短可见时长（ACTION_MIN_SHOW_S），而动作后的
+  // 自动观察截图也在同一窗口期——不排除的话模型会把绿字当成界面内容。Win10 2004+ 下
+  // Electron 走 WDA_EXCLUDEFROMCAPTURE，截屏里看不到提示条，用户屏幕照常可见。
+  try { win.setContentProtection(true); } catch { /* 老系统/平台不支持则忽略 */ }
   win.on('closed', () => {
     if (computerUseWin === win) computerUseWin = null;
   });
@@ -840,13 +849,24 @@ function setComputerUseActive(active: boolean): void {
 function pollComputerUseOnce(): void {
   if (computerUsePolling) return;
   if (runtimeState !== 'ready') {
+    computerUsePollErrors = 0;
     if (computerUseActive) setComputerUseActive(false);
     return;
   }
   computerUsePolling = true;
   httpGetJson(`http://127.0.0.1:${runtimePort}/computer-use/status`, 600)
-    .then((resp) => setComputerUseActive(!!resp?.data?.active))
-    .catch(() => { if (computerUseActive) setComputerUseActive(false); })
+    .then((resp) => {
+      computerUsePollErrors = 0;
+      setComputerUseActive(!!resp?.data?.active);
+    })
+    .catch(() => {
+      // sidecar 偶发慢一拍不立刻收提示（否则提示条会闪烁）；连续失败才收起
+      computerUsePollErrors += 1;
+      if (computerUseActive && computerUsePollErrors >= COMPUTER_USE_POLL_MAX_FAILS) {
+        console.warn('[computer-use] 状态轮询连续失败，收起屏顶提示');
+        setComputerUseActive(false);
+      }
+    })
     .finally(() => { computerUsePolling = false; });
 }
 
@@ -864,6 +884,7 @@ function stopComputerUseWatch(): void {
     computerUseTimer = null;
   }
   computerUseActive = false;
+  computerUsePollErrors = 0;
   unregisterComputerUseEsc();
   if (computerUseWin && !computerUseWin.isDestroyed()) {
     computerUseWin.destroy();

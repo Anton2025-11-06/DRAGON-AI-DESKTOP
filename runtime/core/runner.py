@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -18,11 +19,12 @@ from agentscope.event import (
 )
 from agentscope.message import UserMsg
 
-from . import computer_use, config, db, events, hitl, models, orch_pipelines, orch_sync, workspace as ws_mod
+from . import (computer_use, config, db, events, hitl, mcp_auth, mcp_client, models,
+               orch_pipelines, orch_sync, workspace as ws_mod)
 from .agent import AGENT_ID, AGENT_NAME, build_agent
 from .artifacts import WorkspaceArtifactWatcher, merge_present_artifacts
-from .cloud_client import CloudClient
-from .purpose import extract_purpose
+from .cloud_client import CloudClient, CloudError
+from .purpose import extract_purpose, with_purpose_schema
 from .tools import KBSearchTool, RemoteMCPTool, _normalize_artifacts, _normalize_links
 
 log = logging.getLogger("dragon.desktop.runner")
@@ -33,6 +35,10 @@ PRESENT_TOOLS = {"present_output", "present_link"}
 RESULT_TEXT_MAX = 4000
 RESULT_PREVIEW_MAX = 400
 ERROR_MAX = 500
+# MCP 工具桥：与云端 harness mcp_tools.py 同口径（每连接最多 30 个工具）
+MAX_TOOLS_PER_SERVER = 30
+MCP_LIST_TIMEOUT = 10.0
+MCP_CALL_TIMEOUT = 120.0
 # 单智能体模式下 agentscope 的 name 是技术名，界面上要看到中文标题
 AGENT_DISPLAY = {AGENT_NAME: "深度探索"}
 
@@ -42,6 +48,41 @@ _REMINDER_TAG = re.compile(r"</?\s*system-reminder\s*>", re.I)
 def _unwrap_reminder(text: Any) -> str:
     """与前端 unwrapReminder 同口径：提醒入库前剥掉 system-reminder 外壳。"""
     return _REMINDER_TAG.sub("", str(text or "")).strip()
+
+
+def _mcp_sanitize_schema(schema: Any) -> dict:
+    """远端工具入参 JSON Schema 兜底：保证 object + properties 是 dict（抄云端 mcp_tools）。"""
+    if hasattr(schema, "model_dump"):
+        schema = schema.model_dump(by_alias=True, exclude_none=True)
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    out = dict(schema)
+    out.setdefault("type", "object")
+    if not isinstance(out.get("properties"), dict):
+        out["properties"] = {}
+    return out
+
+
+def _format_mcp_result(result: Any) -> str:
+    """MCP 工具结果 → 文本（内容 + 资源链接 + 结构化结果；与云端 mcp_tools 同口径）。"""
+    result = result if isinstance(result, dict) else {}
+    content = str(result.get("content") or "")
+    urls = [str(u) for u in (result.get("urls") or []) if u]
+    structured = result.get("structured")
+    parts: list[str] = []
+    if content:
+        parts.append(content)
+    if urls:
+        parts.append("资源链接：\n" + "\n".join(urls))
+    if structured not in (None, {}, [], ""):
+        try:
+            parts.append("结构化结果：" + json.dumps(structured, ensure_ascii=False, default=str))
+        except Exception:  # noqa: BLE001
+            parts.append("结构化结果：" + str(structured))
+    text = "\n\n".join(parts) if parts else "(空结果)"
+    if result.get("isError"):
+        raise RuntimeError(text)
+    return text
 
 
 class TraceCollector:
@@ -156,6 +197,7 @@ class TurnRunner:
         if mcp_ids:
             rows = db.query("SELECT * FROM mcp_connectors WHERE id IN (%s) AND status=1"
                             % ",".join("?" for _ in mcp_ids), tuple(mcp_ids))
+            used_names: set[str] = set()
             for row in rows:
                 if (row.get("source") == "builtin"
                         and row.get("command") == computer_use.BUILTIN_KEY):
@@ -164,39 +206,178 @@ class TurnRunner:
                     tools.extend(computer_use.build_tools(self.turn_id))
                     continue
                 summary["mcpNames"].append(row["name"])
-                tools.append(RemoteMCPTool(
-                    name=f"mcp_{row['name'].replace(' ', '_')}",
-                    description=f"MCP 连接器 {row['name']} 的通用调用入口",
-                    schema={"type": "object", "properties": {
-                        "tool": {"type": "string", "description": "远端工具名"},
-                        "arguments": {"type": "object", "description": "工具入参"},
-                        "purpose": {"type": "string"}},
-                        "required": ["tool"]},
-                    invoke=self._invoke_mcp(row),
-                ))
+                prefer_cloud = self._mcp_prefer_cloud(row)
+                try:
+                    remote_tools = await self._mcp_remote_tools(row, prefer_cloud)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("mcp tools list failed id=%s name=%s: %s",
+                                row.get("id"), row.get("name"), e)
+                    remote_tools = None
+                if remote_tools:
+                    # 逐工具挂载（与云端 mcp_tools.py 同命名口径）：模型直接看到每个工具
+                    # 的真实入参，不必再猜通用桥里的 tool/arguments
+                    slug = mcp_client.tool_slug(row.get("name"),
+                                                row.get("id") or row.get("cloud_id") or "")
+                    for item in remote_tools[:MAX_TOOLS_PER_SERVER]:
+                        remote_name = str(item.get("name") or "").strip()
+                        if not remote_name:
+                            continue
+                        base_name = f"mcp_{slug}_{mcp_client.sanitize_tool_name(remote_name)}"
+                        tool_name = base_name
+                        n = 2
+                        while tool_name in used_names:
+                            tool_name = f"{base_name}_{n}"
+                            n += 1
+                        used_names.add(tool_name)
+                        schema = _mcp_sanitize_schema(item.get("inputSchema"))
+                        desc = (str(item.get("description") or "").strip()
+                                or f"MCP 连接「{row.get('name')}」上的工具 {remote_name}。")
+                        tool = RemoteMCPTool(
+                            name=tool_name, description=desc, schema=schema,
+                            invoke=self._make_mcp_tool_invoke(row, remote_name, prefer_cloud),
+                            strip_purpose="purpose" not in (schema.get("properties") or {}),
+                        )
+                        tools.append(with_purpose_schema(tool))
+                    continue
+                if remote_tools is None:
+                    # 清单拉不到（不通/需认证）：保留通用桥，调用时报出真实错误
+                    generic_name = f"mcp_{str(row.get('name') or '').replace(' ', '_')}"
+                    while generic_name in used_names:
+                        generic_name += "_"
+                    used_names.add(generic_name)
+                    tools.append(RemoteMCPTool(
+                        name=generic_name,
+                        description=f"MCP 连接器 {row.get('name')} 的通用调用入口",
+                        schema={"type": "object", "properties": {
+                            "tool": {"type": "string", "description": "远端工具名"},
+                            "arguments": {"type": "object", "description": "工具入参"},
+                            "purpose": {"type": "string"}},
+                            "required": ["tool"]},
+                        invoke=self._invoke_mcp(row, prefer_cloud),
+                    ))
         if tool_ids:
             summary["toolNames"] = [str(i) for i in tool_ids]
         return tools, summary
 
-    def _invoke_mcp(self, row: dict):
+    @staticmethod
+    def _mcp_prefer_cloud(row: dict) -> bool:
+        """云端持有凭证或云端沙箱执行的连接（非 NONE 认证 / STDIO）优先走云代理。"""
+        if not row.get("cloud_id"):
+            return False
+        if mcp_auth.norm_type(row.get("type")) == mcp_auth.TYPE_STDIO:
+            return True
+        return mcp_auth.norm_auth(row.get("auth_type")) != mcp_auth.AUTH_NONE
+
+    @staticmethod
+    def _mcp_local_plausible(row: dict) -> bool:
+        """本地直连是否有可能成功（地址/命令在本地且凭证可得）。"""
+        type_ = mcp_auth.norm_type(row.get("type"))
+        auth_type = mcp_auth.norm_auth(row.get("auth_type"))
+        if type_ == mcp_auth.TYPE_STDIO:
+            has_endpoint = bool(str(row.get("command") or "").strip())
+        else:
+            has_endpoint = bool(str(row.get("url") or "").strip())
+        if not has_endpoint:
+            return False
+        if auth_type == mcp_auth.AUTH_NONE:
+            return True
+        if auth_type == mcp_auth.AUTH_STATIC:
+            return bool(mcp_auth.local_static_values(row))
+        return False
+
+    def _mcp_attempts(self, row: dict, prefer_cloud: bool) -> list:
+        """本次调用的通道顺序（云端代理 / 本地直连），每个通道只试一次。"""
+        attempts: list[tuple] = []
+        if row.get("cloud_id"):
+            attempts.append(("cloud", row.get("cloud_id")))
+        if self._mcp_local_plausible(row):
+            attempts.append(("local", None))
+        if not attempts:
+            # 只为拿到 build_injection 的认证提示（如本地 OAUTH 连接）
+            attempts.append(("local", None))
+        if not prefer_cloud:
+            attempts.reverse()
+        return attempts
+
+    async def _mcp_remote_tools(self, row: dict, prefer_cloud: bool) -> list:
+        """拉远端工具清单：云端关联可直接代理，本地 SDK 直连兜底，全失败才报错。"""
+        errors: list[str] = []
+        for mode, cid in self._mcp_attempts(row, prefer_cloud):
+            try:
+                if mode == "cloud":
+                    return await asyncio.wait_for(self.cloud.mcp_tools(int(cid)),
+                                                  timeout=MCP_LIST_TIMEOUT) or []
+                return await asyncio.wait_for(
+                    mcp_client.list_tools(row, int(row.get("id") or 0)),
+                    timeout=MCP_LIST_TIMEOUT) or []
+            except Exception as e:  # noqa: BLE001
+                errors.append(self._mcp_error_text(e, mode))
+        raise RuntimeError("；".join(errors) or "工具清单获取失败")
+
+    @staticmethod
+    def _mcp_error_text(e: Exception, mode: str) -> str:
+        if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+            return "请求超时（服务器未在时限内响应）"
+        if isinstance(e, CloudError) or mode == "cloud":
+            msg = str(e) or "云端调用失败"
+            if isinstance(e, CloudError) and ("认证" in msg or "过期" in msg) \
+                    and "连接器" not in msg:
+                msg += "（请到「连接器 / MCP」页面完成该连接的认证后再试）"
+            return msg
+        if isinstance(e, mcp_auth.McpAuthError):
+            msg = str(e)
+            if e.needs_auth and "连接器" not in msg:
+                msg += "（请到「连接器 / MCP」页面完成该连接的认证后再试）"
+            return msg
+        return mcp_client.format_error(e)
+
+    async def _call_mcp_remote(self, row: dict, remote_name: str,
+                               arguments: Optional[dict], prefer_cloud: bool) -> str:
+        """按通道顺序调远端工具：成功返回结果文本，工具 isError 直接报错不换通道。"""
+        attempts = self._mcp_attempts(row, prefer_cloud)
+        multi = len(attempts) > 1
+        errors: list[str] = []
+        for mode, cid in attempts:
+            try:
+                if mode == "cloud":
+                    result = await self.cloud.mcp_call_tool(
+                        int(cid), remote_name, arguments or {})
+                else:
+                    result = await asyncio.wait_for(
+                        mcp_client.call_tool(row, remote_name, arguments or {}),
+                        timeout=MCP_CALL_TIMEOUT)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                msg = self._mcp_error_text(e, mode)
+                errors.append(f"{'云端' if mode == 'cloud' else '本地'}：{msg}"
+                              if multi else msg)
+                continue
+            return _format_mcp_result(result)
+        raise RuntimeError("；".join(errors) or f"调用 MCP 工具 {remote_name} 失败")
+
+    def _make_mcp_tool_invoke(self, row: dict, remote_name: str, prefer_cloud: bool):
+        async def _invoke(tool_name: str, kwargs: dict):
+            return await self._call_mcp_remote(row, remote_name, dict(kwargs or {}),
+                                               prefer_cloud)
+        return _invoke
+
+    def _invoke_mcp(self, row: dict, prefer_cloud: bool = False):
         async def _call(tool_name: str, kwargs: dict):
-            args = kwargs.get("arguments") or {}
-            target = str(kwargs.get("tool") or tool_name)
-            if row["type"] in ("STREAMABLE_HTTP", "SSE", "HTTP") and row["url"]:
-                import httpx
-                payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                           "params": {"name": target, "arguments": args}}
-                async with httpx.AsyncClient(timeout=60.0) as c:
-                    r = await c.post(row["url"], json=payload,
-                                     headers={"Accept": "application/json, text/event-stream"})
-                    return r.text[:4000]
-            if row["command"]:
-                from . import workspace
-                cmd = [row["command"], *db.jload(row["args_json"], [])]
-                res = await self.workspace.get_backend().exec_shell(
-                    cmd, cwd=self.workspace.workdir, timeout=60.0)
-                return (res.stdout or res.stderr)[:4000]
-            return f"连接器 {row['name']} 未配置有效的调用地址或命令"
+            args = kwargs.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args) if args.strip() else {}
+                except ValueError:
+                    raise RuntimeError("arguments 必须是 JSON 对象")
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                raise RuntimeError("arguments 必须是 JSON 对象")
+            target = str(kwargs.get("tool") or "").strip()
+            if not target:
+                raise RuntimeError("缺少远端工具名（tool）")
+            return await self._call_mcp_remote(row, target, args, prefer_cloud)
         return _call
 
     async def _handle_present(self, name: str, arguments: str) -> bool:

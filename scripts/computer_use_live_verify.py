@@ -4,18 +4,20 @@
 用法（Windows，真实桌面环境）：
     venv\\Scripts\\python.exe scripts\\computer_use_live_verify.py [--click X,Y]
 
-流程（对齐「提示只在真正操控期间显示」的新语义）：
+流程（对齐「提示只在真正操控期间显示 + 最短可见时长」的语义）：
 1. 若 17890 上已有健康的 DRAGON-AI sidecar（桌面端已运行）则直接复用；否则用独立
    user-data（user-data-cu-live）拉起真实 Electron（脚本结束时收掉自己起的进程树）；
 2. 起本地 mock OpenAI 服务：第一回合返回 computer_use_click(界面空白点) 工具调用；
    第二回合先延迟 3.5 秒（模拟模型思考间隙）再返回 4 秒的 computer_use_drag；
    第三回合挂起（模拟模型长时间响应，验证取消把挂起请求一起掐断）；
 3. 通过 sidecar HTTP API 注册模型、建会话，挂载内置「电脑操控」连接器发一句话；
-4. 断言：真实点击生效（光标落到点击点、命中/前台窗口为 DRAGON-AI）；click 结束即
-   撤掉活跃态——等模型的 3.5 秒间隙 /computer-use/status 为 inactive、屏顶不显示；
-   拖拽执行期间 status 为 active、Electron 屏顶出现绿色大字「DRAGON-AI正在操作，ESC取消」；
+4. 断言：真实点击生效（光标落到点击点、命中/前台窗口为 DRAGON-AI）；click 结束后
+   活跃态保留最短可见时长（ACTION_MIN_SHOW_S）再撤掉，等模型的 3.5 秒间隙中段
+   /computer-use/status 为 inactive、屏顶提示窗不显示；拖拽执行期间 status 为 active、
+   Electron 屏顶弹出提示窗「DRAGON-AI正在操作，ESC取消」——提示窗开了内容保护
+   （setContentProtection），截屏像素里看不到绿字，O1 按窗口标题枚举确认可见；
 5. 用 SendInput 真实按 ESC：Electron 全局热键日志出现、在途拖拽被立即打断（光标没到
-   终点、左键已松开）、本轮变 INTERRUPTED、状态回 inactive、屏顶提示消失（绿色像素回落）。
+   终点、左键已松开）、本轮变 INTERRUPTED、状态回 inactive、屏顶提示窗隐藏。
 
 注意：运行时会真实移动鼠标到 --click 指定的界面内空白点点击一次，再缓慢拖拽
 100x60 像素（中途被 ESC 取消），并真实按一次 ESC。
@@ -54,6 +56,7 @@ WINDOW_TITLE = "DRAGON-AI Desktop"
 DEFAULT_CLICK = (520, 420)  # 首页空态主内容区左侧空白（不落在任何按钮/卡片上）
 BAND_H = 260                # 屏顶提示所在的顶部条带高度（物理像素，覆盖 100%~200% 缩放）
 ESC_TEXT = "DRAGON-AI正在操作，ESC取消"
+OVERLAY_WINDOW_TITLE = "DRAGON-AI 正在操作"  # electron/main.ts 提示窗的窗口标题
 DRAG_GAP_S = 3.5     # 「等模型」间隙：mock 延迟这么久才发下一个工具调用，期间不该显示提示
 DRAG_SECONDS = 4.0   # 拖拽时长：提供足够长的「操控中」观察 / 截图 / ESC 窗口
 DRAG_END_DX, DRAG_END_DY = 100, 60  # 拖拽终点相对起点的偏移（仍在窗口内空白处）
@@ -570,7 +573,7 @@ def main() -> None:
             time.sleep(0.1)
         in_gap = (mstate.gap_started_at is not None
                   and (mstate.gap_finished_at is None or time.time() < mstate.gap_finished_at))
-        check("T5 动作结束立即撤掉活跃态（click 完即 inactive，等模型间隙 ≠ 正在操作）",
+        check("T5 动作结束保留最短可见时长后撤掉活跃态（等模型间隙中段 inactive）",
               gap_snap.get("active") is False and (gap_snap.get("turnIds") or []) == [] and in_gap,
               f"snap={gap_snap} in_gap={in_gap}")
 
@@ -579,8 +582,9 @@ def main() -> None:
         green_gap = green_count(band_gap)
         ImageGrab.grab(bbox=(0, 0, w, h)).convert("RGB").save(
             SHOTS_DIR / "CU-LIVE-01-等模型间隙-提示不显示.png")
-        check("T6 等模型间隙屏顶不显示提示（绿色像素≈基线）",
-              green_gap <= base_green + 30, f"green {base_green}->{green_gap}")
+        check("T6 等模型间隙屏顶不显示提示（提示窗不可见且绿色像素≈基线）",
+              find_window(OVERLAY_WINDOW_TITLE, timeout=0.2) is None
+              and green_gap <= base_green + 30, f"green {base_green}->{green_gap}")
 
         # ---------- 5. 拖拽动作期间：提示出现 ----------
         drag_snap = wait_until(
@@ -598,9 +602,12 @@ def main() -> None:
         full = ImageGrab.grab(bbox=(0, 0, w, h)).convert("RGB")
         full.save(SHOTS_DIR / "CU-LIVE-02-拖拽动作中-屏顶绿色大字.png")
         band.save(SHOTS_DIR / "CU-LIVE-02b-屏顶提示特写.png")
-        check("O1 屏顶出现悬浮提示：绿色像素显著增加且顶部条带发生大面积变化",
-              green_now - base_green >= 80 and changed >= 2000,
+        check("O1 屏顶出现悬浮提示窗：窗口按标题枚举可见（内容保护下截屏看不到绿字）",
+              find_window(OVERLAY_WINDOW_TITLE, timeout=1.5) is not None,
               f"green {base_green}->{green_now} (+{green_now - base_green}) changed={changed}")
+        check("O1b 内容保护生效：提示窗不会出现在截屏里（绿色像素未出现提示条量级的增长）",
+              green_now - base_green < 80,
+              f"green {base_green}->{green_now} (+{green_now - base_green})")
         check("O2 ESC 全局热键注册成功（main.log 无注册失败）",
               "ESC 全局热键注册失败" not in main_log_text() and "ESC 热键注册异常" not in main_log_text())
 
@@ -669,8 +676,9 @@ def main() -> None:
         green_after = green_count(band_after)
         full_after = ImageGrab.grab(bbox=(0, 0, w, h)).convert("RGB")
         full_after.save(SHOTS_DIR / "CU-LIVE-03-ESC取消后-屏顶提示消失.png")
-        check("S7 屏顶悬浮提示已消失（绿色像素回落至基线附近）",
-              green_after <= base_green + 30,
+        check("S7 屏顶悬浮提示已隐藏（提示窗不可见且绿色像素回落至基线附近）",
+              find_window(OVERLAY_WINDOW_TITLE, timeout=0.2) is None
+              and green_after <= base_green + 30,
               f"green {green_now}->{green_after} (基线 {base_green})")
 
         print("\n证据文件：")

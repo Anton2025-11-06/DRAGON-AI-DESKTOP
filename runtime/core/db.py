@@ -159,6 +159,10 @@ CREATE TABLE IF NOT EXISTS mcp_connectors (
   args_json TEXT DEFAULT '[]',
   env_json TEXT DEFAULT '{}',
   auth_type TEXT DEFAULT 'NONE',
+  auth_scope TEXT DEFAULT 'SHARED',
+  auth_config_json TEXT DEFAULT '{}',
+  auth_secret_json TEXT DEFAULT '{}',
+  description TEXT DEFAULT '',
   status INTEGER NOT NULL DEFAULT 1,
   source TEXT NOT NULL DEFAULT 'local',
   cloud_id INTEGER,
@@ -249,6 +253,10 @@ def new_id() -> str:
 _MIGRATIONS = [
     ("local_models", "supports_audio", "INTEGER NOT NULL DEFAULT 0"),
     ("mcp_connectors", "description", "TEXT DEFAULT ''"),
+    # 连接器认证与云端 mcp_auth 同口径：归属/脱敏声明/共享凭证值（绝不下发接口）
+    ("mcp_connectors", "auth_scope", "TEXT DEFAULT 'SHARED'"),
+    ("mcp_connectors", "auth_config_json", "TEXT DEFAULT '{}'"),
+    ("mcp_connectors", "auth_secret_json", "TEXT DEFAULT '{}'"),
     ("messages", "segments", "TEXT DEFAULT '[]'"),
 ]
 

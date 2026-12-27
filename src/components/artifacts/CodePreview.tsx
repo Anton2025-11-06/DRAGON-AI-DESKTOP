@@ -4,7 +4,7 @@ import { ensureMonacoThemes, monaco } from './monacoSetup';
 /**
  * 只读 Monaco 代码预览（对齐 WorkBuddy CodePreview）：
  * - 支持 py/js/ts/json/yaml/... 语法高亮（语言 id 由 monacoLanguage 给出）；
- * - 内容流式更新时按公共前后缀做最小范围 executeEdits，不重置滚动位置，
+ * - 内容流式更新时按公共前后缀做最小范围 model.applyEdits，不重置滚动位置，
  *   文件一边写一边刷新也不闪、不跳顶；
  * - 滚动条 / minimap / 右键复制 / 查找（Ctrl+F）均为 Monaco 原生能力。
  */
@@ -99,7 +99,9 @@ export default function CodePreview({ value, language, theme, path }: {
     }
     const posStart = model.getPositionAt(start);
     const posEnd = model.getPositionAt(endPrev);
-    editor.executeEdits('artifact-live-update', [{
+    // 只读编辑器上 editor.executeEdits 会被 Monaco 直接拒绝（readOnly 时 return false，
+    // 界面永远停在旧内容）；改在文本模型层应用最小 diff 编辑，视图随内容事件刷新
+    model.applyEdits([{
       range: new monaco.Range(
         posStart.lineNumber, posStart.column, posEnd.lineNumber, posEnd.column,
       ),

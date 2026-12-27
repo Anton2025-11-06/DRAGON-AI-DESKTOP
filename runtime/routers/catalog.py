@@ -2,8 +2,10 @@
 """资源目录：模型 / 技能仓库 / 云端知识库 / 编排智能体 / 挂载选项 / MCP / 账号。"""
 from __future__ import annotations
 
+import ast
 import asyncio
 import io
+import json
 import logging
 import re
 import time
@@ -13,8 +15,10 @@ from typing import Optional
 
 from fastapi import APIRouter, File, Query, UploadFile
 
-from core import config, db, models, orch_sync, workspace as ws_mod
-from core.cloud_client import CloudClient, CloudError, jwt_exp
+from core import config, db, mcp_auth, mcp_client, models, orch_sync, workspace as ws_mod
+from core.cloud_client import (
+    AUTH_EXPIRED_MESSAGE, AUTH_MISSING_MESSAGE, CloudClient, CloudError, jwt_exp,
+)
 
 router = APIRouter(tags=["资源目录"])
 log = logging.getLogger("dragon.desktop.catalog")
@@ -107,7 +111,8 @@ async def update_settings(body: dict):
 
 @router.get("/models")
 async def list_models():
-    return _ok({"items": models.list_models(), "total": len(models.list_models())})
+    items = models.list_models()
+    return _ok({"items": items, "total": len(items)})
 
 
 @router.get("/models/usable")
@@ -589,29 +594,47 @@ async def push_skill(skill_id: int):
         return _err(400, str(e))
 
 
+def _cloud_skill_items(rows: list[dict]) -> list[dict]:
+    return [{**r, "raw": db.jload(r["raw_json"], {})} for r in rows]
+
+
 @router.get("/skills/cloud")
 async def cloud_skills(refresh: bool = False):
-    """列云端技能仓库（先读缓存；refresh=true 或缓存空时拉云端）。"""
-    cached = db.query("SELECT * FROM cloud_skills ORDER BY id DESC")
+    """列云端技能仓库（先读缓存；refresh=true 或缓存空时拉云端并全量对齐缓存）。"""
+    cached = db.query("SELECT * FROM cloud_skills ORDER BY cloud_id DESC")
     if not refresh and cached:
-        return _ok({"items": [{**r, "raw": db.jload(r["raw_json"], {})} for r in cached]})
+        last = max((r.get("synced_at") or "" for r in cached), default="")
+        return _ok({"items": _cloud_skill_items(cached), "syncedAt": last})
     try:
         rows = await CloudClient().skills_page()
     except Exception as e:  # noqa: BLE001
-        if cached:
-            return _ok({"items": [{**r, "raw": db.jload(r["raw_json"], {})} for r in cached]})
+        # 主动刷新失败必须如实报错：以前静默回退旧缓存还回 200，界面既没报错也没变化，
+        # 「刷新云端」看起来就是个假按钮
         return _err(400, str(e))
+    seen: list[int] = []
+    ts = db.now()
     for r in rows:
         cid = r.get("id")
+        if cid is None:
+            continue
+        cid = int(cid)
+        seen.append(cid)
         db.execute("INSERT INTO cloud_skills(cloud_id,name,code,description,category,raw_json,"
                    "synced_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(cloud_id) DO UPDATE SET "
                    "name=excluded.name, code=excluded.code, description=excluded.description,"
                    "category=excluded.category, raw_json=excluded.raw_json,"
                    "synced_at=excluded.synced_at",
-                   (cid, r.get("name"), r.get("code"), r.get("description"),
-                    r.get("category"), db.jdump(r), db.now()))
-    items = db.query("SELECT * FROM cloud_skills ORDER BY id DESC")
-    return _ok({"items": [{**r, "raw": db.jload(r["raw_json"], {})} for r in items]})
+                   (cid, r.get("name") or r.get("code") or str(cid), r.get("code") or "",
+                    r.get("description") or "", r.get("category") or "", db.jdump(r), ts))
+    # 全量对齐：云端已删除（或换了账号）的技能不能一直赖在缓存里
+    if seen:
+        marks = ",".join("?" for _ in seen)
+        db.execute(f"DELETE FROM cloud_skills WHERE cloud_id IS NULL OR cloud_id NOT IN ({marks})",
+                   tuple(seen))
+    else:
+        db.execute("DELETE FROM cloud_skills")
+    items = _cloud_skill_items(db.query("SELECT * FROM cloud_skills ORDER BY cloud_id DESC"))
+    return _ok({"items": items, "syncedAt": ts, "refreshed": True})
 
 
 @router.post("/skills/cloud/{cloud_id}/download")
@@ -928,7 +951,7 @@ async def pull_orch_agents(body: dict = None):
     cloud = CloudClient()
     pulled = 0
     skipped = 0
-    errors: list[str] = []
+    errors: list[tuple[str, str]] = []
 
     normalize = orch_sync.normalize_detail
 
@@ -938,7 +961,10 @@ async def pull_orch_agents(body: dict = None):
             rows = await cloud.orch_page(mode)
         except Exception as e:  # noqa: BLE001
             log.warning("orch pull %s page failed: %s", mode, e)
-            errors.append(f"{mode}: {e}")
+            errors.append((mode, str(e)))
+            # 未登录/登录过期是四个模式共同的前置条件，后续模式不用再撞一遍 403
+            if str(e) in (AUTH_MISSING_MESSAGE, AUTH_EXPIRED_MESSAGE):
+                break
             continue
         for r in rows:
             cid = r.get("id")
@@ -982,7 +1008,17 @@ async def pull_orch_agents(body: dict = None):
                             db.jdump(config_json), status, "cloud", ts, ts))
             pulled += 1
     if pulled == 0 and skipped == 0 and errors:
-        return _err(400, "; ".join(errors))
+        # 多模式同因失败（如未登录）时按文案去重：同一句话只提示一次，不再逐模式重复；
+        # 只有多类错误或部分模式失败时才带模式前缀定位
+        grouped: dict[str, list[str]] = {}
+        for mode, err in errors:
+            grouped.setdefault(err, []).append(mode)
+        if len(grouped) == 1:
+            err, ms = next(iter(grouped.items()))
+            if len(ms) == len(modes) or err in (AUTH_MISSING_MESSAGE, AUTH_EXPIRED_MESSAGE):
+                return _err(400, err)
+        return _err(400, "；".join(
+            f"{'/'.join(ms)}: {err}" for err, ms in grouped.items()))
     msg = f"已从云端拉取 {pulled} 条编排配置"
     if skipped:
         msg += f"，{skipped} 条详情获取失败已跳过（保留原有配置）"
@@ -999,8 +1035,9 @@ async def options(kind: str):
             items = await cloud.knowledge_options()
             return _ok({"items": items, "total": len(items)})
         if kind == "mcp":
-            return _ok({"items": [{**r, "args": db.jload(r["args_json"], [])}
-                                  for r in db.query("SELECT * FROM mcp_connectors WHERE status=1")]})
+            items = [_connector_view(r)
+                     for r in db.query("SELECT * FROM mcp_connectors WHERE status=1")]
+            return _ok({"items": items, "total": len(items)})
         if kind == "skill":
             items = [{"id": r["id"], "name": r["name"], "code": r["code"],
                       "description": r["description"]}
@@ -1016,15 +1053,125 @@ async def options(kind: str):
 
 # ==================== 连接器 & MCP ====================
 
+_MISSING = object()
+
+
+def _body_field(body: dict, *names: str):
+    """按候选键名取 body 里第一个显式给出的值（区分「没传」与「传了空」）。"""
+    for name in names:
+        if name in body and body.get(name) is not None:
+            return body.get(name)
+    return _MISSING
+
+
+def _soft_json(raw, default):
+    """JSON 文本/已解析对象宽容解析（云端列表接口的 args/env 是 JSON 字符串）。"""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (list, dict)):
+        return raw
+    try:
+        return json.loads(str(raw))
+    except (ValueError, TypeError):
+        try:
+            return ast.literal_eval(str(raw))
+        except (ValueError, SyntaxError):
+            return default
+
+
+def _connector_view(r: dict) -> dict:
+    """连接器行 → 下发给前端的形状：绝不下发 auth_secret_json，auth_config 已脱敏。"""
+    cfg = mcp_auth.soft_loads(r.get("auth_config_json"))
+    return {
+        "id": r.get("id"),
+        "name": r.get("name") or "",
+        "type": r.get("type") or mcp_auth.TYPE_STREAMABLE_HTTP,
+        "url": r.get("url") or "",
+        "command": r.get("command") or "",
+        "args": _soft_json(r.get("args_json"), []),
+        "env": _soft_json(r.get("env_json"), {}),
+        "description": r.get("description") or "",
+        "status": bool(r.get("status")),
+        "source": r.get("source") or "local",
+        "cloudId": r.get("cloud_id"),
+        "authType": mcp_auth.norm_auth(r.get("auth_type")),
+        "authScope": mcp_auth.norm_scope(r.get("auth_scope")),
+        "authConfig": mcp_auth.public_config(cfg),
+        "authConfigured": bool(mcp_auth.soft_loads(r.get("auth_secret_json"))),
+        "created_at": r.get("created_at"),
+        "updated_at": r.get("updated_at"),
+    }
+
+
+def _cloud_save_payload(row: dict) -> dict:
+    """本地连接器行 → 云端 McpServerSaveRequest（创建/修改共用）。"""
+    name = str(row.get("name") or "").strip()
+    if not name:
+        raise ValueError("连接器名称不能为空")
+    if len(name) > 128:
+        raise ValueError("连接器名称不能超过 128 字")
+    type_ = mcp_auth.norm_type(row.get("type"))
+    if type_ not in mcp_auth.TRANSPORT_TYPES:
+        raise ValueError(f"不支持的连接类型: {row.get('type')}")
+    desc = str(row.get("description") or "").strip()
+    if not desc:
+        raise ValueError("填写描述后才能同步到云端（云端必填：智能体靠它判断何时调用）")
+    if len(desc) > 500:
+        raise ValueError("描述不能超过 500 字")
+    body: dict = {"name": name, "type": type_, "description": desc,
+                  "status": bool(row.get("status", 1))}
+    if type_ == mcp_auth.TYPE_STDIO:
+        command = str(row.get("command") or "").strip()
+        if not command:
+            raise ValueError("STDIO 启动命令不能为空")
+        body["command"] = command[:255]
+        args_val = _soft_json(row.get("args_json", row.get("args")), [])
+        if isinstance(args_val, list) and args_val:
+            args_text = json.dumps(args_val, ensure_ascii=False)
+            if len(args_text) > 1000:
+                raise ValueError("启动参数 JSON 超过云端 1000 字上限")
+            body["args"] = args_text
+        env_val = _soft_json(row.get("env_json", row.get("env")), {})
+        if isinstance(env_val, dict) and env_val:
+            env_text = json.dumps(env_val, ensure_ascii=False)
+            if len(env_text) > 1000:
+                raise ValueError("环境变量 JSON 超过云端 1000 字上限")
+            body["env"] = env_text
+    else:
+        url = str(row.get("url") or "").strip()
+        if url:
+            if len(url) > 500:
+                raise ValueError("连接地址不能超过 500 字")
+            body["url"] = url
+    auth_type = mcp_auth.norm_auth(row.get("auth_type"))
+    auth_scope = mcp_auth.norm_scope(row.get("auth_scope"))
+    cfg = mcp_auth.soft_loads(row.get("auth_config_json"))
+    # hasClientSecret 是云端下发时的只读标记，回传前剔掉（loginEnv 的 *** 云端按旧值回填）
+    cfg_clean = {k: v for k, v in cfg.items() if k != "hasClientSecret"}
+    if auth_type in (mcp_auth.AUTH_OAUTH, mcp_auth.AUTH_DEVICE, mcp_auth.AUTH_CLI):
+        auth_scope = mcp_auth.SCOPE_USER
+    if auth_type == mcp_auth.AUTH_NONE:
+        auth_scope = mcp_auth.SCOPE_SHARED
+        cfg_clean = {}
+    body["auth_type"] = auth_type
+    body["auth_scope"] = auth_scope
+    body["auth_config"] = cfg_clean
+    if auth_type == mcp_auth.AUTH_STATIC and auth_scope == mcp_auth.SCOPE_SHARED:
+        secret = mcp_auth.soft_loads(row.get("auth_secret_json"))
+        if secret:
+            body["auth_secret"] = secret
+    return body
+
+
 @router.get("/connectors")
 async def list_connectors():
     items = []
     for r in db.query("SELECT * FROM mcp_connectors ORDER BY id DESC"):
-        items.append({**r, "args": db.jload(r["args_json"], []),
-                      "env": db.jload(r["env_json"], {}),
-                      # 前端方便：同时挂一份驼峰别名，authType/cloudId 驱动 CLI 认证入口
-                      "authType": str(r.get("auth_type") or "NONE").upper(),
-                      "cloudId": r.get("cloud_id")})
+        item = _connector_view(r)
+        # 本地连接器（未关联云端）附一份认证状态：前端据此画徽标（云端的走 /cli-states）
+        if not r.get("cloud_id") and item["authType"] != mcp_auth.AUTH_NONE:
+            item["authState"] = mcp_auth.local_auth_status(r)
+        items.append(item)
     return _ok({"items": items})
 
 
@@ -1035,30 +1182,151 @@ async def save_connector(body: dict):
         return _err(400, "连接器名称不能为空")
     ts = db.now()
     cid = body.get("id")
+    existing = None
     if cid:
         existing = db.query_one("SELECT * FROM mcp_connectors WHERE id=?", (cid,))
-        if existing and existing.get("source") == "builtin":
+        if not existing:
+            return _err(404, "连接器不存在")
+        if existing.get("source") == "builtin":
             # 内置连接器只允许切换启停：名称/命令等由版本维护，不允许被表单改坏
             db.execute("UPDATE mcp_connectors SET status=?, updated_at=? WHERE id=?",
                        (1 if body.get("status", True) else 0, ts, cid))
-            return _ok(db.query_one("SELECT * FROM mcp_connectors WHERE id=?", (cid,)),
-                       "已保存")
-    params = (name, str(body.get("type") or "STREAMABLE_HTTP"),
-              str(body.get("url") or ""), str(body.get("command") or ""),
-              db.jdump(body.get("args") or []), db.jdump(body.get("env") or {}),
-              str(body.get("authType") or "NONE"),
-              1 if body.get("status", True) else 0, ts)
-    if cid:
-        db.execute("UPDATE mcp_connectors SET name=?,type=?,url=?,command=?,args_json=?,"
-                   "env_json=?,auth_type=?,status=?,updated_at=? WHERE id=?",
-                   params + (cid,))
-        row_id = int(cid)
+            row = db.query_one("SELECT * FROM mcp_connectors WHERE id=?", (cid,))
+            return _ok(_connector_view(row), "已保存")
+    old = existing or {}
+    raw_type = _body_field(body, "type")
+    if raw_type is _MISSING:
+        type_ = mcp_auth.norm_type(old.get("type") or mcp_auth.TYPE_STREAMABLE_HTTP)
     else:
-        row_id = db.execute("INSERT INTO mcp_connectors(name,type,url,command,args_json,"
-                            "env_json,auth_type,status,source,created_at,updated_at)"
-                            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                            params[:8] + ("local", ts, ts))
-    return _ok(db.query_one("SELECT * FROM mcp_connectors WHERE id=?", (row_id,)), "已保存")
+        type_ = mcp_auth.norm_type(raw_type)
+    if type_ not in mcp_auth.TRANSPORT_TYPES:
+        return _err(400, f"不支持的连接类型: {raw_type}（可选 {'/'.join(mcp_auth.TRANSPORT_TYPES)}）")
+    url_val = _body_field(body, "url")
+    if url_val is _MISSING:
+        url = str(old.get("url") or "").strip()
+    else:
+        url = str(url_val or "").strip()
+    cmd_val = _body_field(body, "command")
+    if cmd_val is _MISSING:
+        command = str(old.get("command") or "").strip()
+    else:
+        command = str(cmd_val or "").strip()
+    desc_val = _body_field(body, "description")
+    if desc_val is _MISSING:
+        description = str(old.get("description") or "").strip()
+    else:
+        description = str(desc_val or "").strip()
+    status_val = _body_field(body, "status")
+    if status_val is _MISSING:
+        status = int(old.get("status", 1)) if existing else 1
+    else:
+        status = 1 if status_val else 0
+
+    args_val = _body_field(body, "args")
+    if args_val is _MISSING:
+        args_val = _soft_json(old.get("args_json"), []) if existing else []
+    if isinstance(args_val, str):
+        try:
+            args_val = json.loads(args_val) if args_val.strip() else []
+        except ValueError:
+            return _err(400, "启动参数必须是 JSON 数组")
+    if not isinstance(args_val, list):
+        return _err(400, "启动参数必须是 JSON 数组")
+    env_val = _body_field(body, "env")
+    if env_val is _MISSING:
+        env_val = _soft_json(old.get("env_json"), {}) if existing else {}
+    if isinstance(env_val, str):
+        try:
+            env_val = json.loads(env_val) if env_val.strip() else {}
+        except ValueError:
+            return _err(400, "环境变量必须是 JSON 对象")
+    if not isinstance(env_val, dict):
+        return _err(400, "环境变量必须是 JSON 对象")
+
+    old_cfg = mcp_auth.soft_loads(old.get("auth_config_json"))
+    old_secret = mcp_auth.soft_loads(old.get("auth_secret_json"))
+    auth_val = _body_field(body, "authType", "auth_type")
+    if auth_val is not _MISSING:
+        auth_type = mcp_auth.norm_auth(auth_val)
+        cfg_val = _body_field(body, "authConfig", "auth_config")
+        raw_cfg = old_cfg if cfg_val is _MISSING else cfg_val
+        scope_val = _body_field(body, "authScope", "auth_scope")
+        raw_scope = (old.get("auth_scope") or mcp_auth.SCOPE_SHARED
+                     if scope_val is _MISSING else scope_val)
+        try:
+            checked = mcp_auth.normalize_connector_auth(type_, auth_type, raw_cfg, raw_scope,
+                                                        bool(url), old_cfg=old_cfg)
+        except mcp_auth.McpAuthError as e:
+            return _err(400, str(e))
+        auth_type = checked["authType"]
+        auth_cfg = checked["authConfig"]
+        auth_scope = checked["authScope"]
+    else:
+        auth_type = mcp_auth.norm_auth(old.get("auth_type"))
+        auth_scope = mcp_auth.norm_scope(old.get("auth_scope"))
+        auth_cfg = old_cfg
+
+    values_val = _body_field(body, "authValues", "auth_values")
+    if auth_type == mcp_auth.AUTH_STATIC:
+        secret = old_secret
+        if values_val is not _MISSING:
+            if isinstance(values_val, str):
+                try:
+                    values_val = mcp_auth.parse_obj(values_val, "凭证取值")
+                except mcp_auth.McpAuthError as e:
+                    return _err(400, str(e))
+            if not isinstance(values_val, dict):
+                return _err(400, "凭证取值必须是 JSON 对象")
+            clean = mcp_auth.clean_static_values(values_val)
+            if clean:
+                missing = mcp_auth.missing_static_fields(auth_cfg, clean)
+                if missing:
+                    return _err(400, f"凭证字段未填写：{'、'.join(missing)}")
+                secret = clean
+    else:
+        secret = {}
+
+    candidate = {
+        "name": name, "type": type_, "url": url, "command": command,
+        "args_json": db.jdump(args_val), "env_json": db.jdump(env_val),
+        "description": description, "status": status,
+        "auth_type": auth_type, "auth_scope": auth_scope,
+        "auth_config_json": db.jdump(auth_cfg), "auth_secret_json": db.jdump(secret),
+    }
+    # 已关联云端的连接器：保存默认先推云端（保持配置互通），失败不落本地；
+    # 「保存并同步」场景传 syncCloud=false 由 push-cloud 单独推，避免推两次
+    sync_cloud = True
+    for key in ("syncCloud", "sync_cloud"):
+        if key in body and body.get(key) is not None:
+            sync_cloud = bool(body.get(key))
+    if existing and existing.get("cloud_id") and sync_cloud:
+        try:
+            payload = _cloud_save_payload(candidate)
+        except ValueError as e:
+            return _err(400, str(e))
+        try:
+            await CloudClient().mcp_server_modify(int(existing["cloud_id"]), payload)
+        except CloudError as e:
+            return _err(400, f"云端保存失败：{e}")
+
+    if existing:
+        db.execute(
+            "UPDATE mcp_connectors SET name=?,type=?,url=?,command=?,args_json=?,env_json=?,"
+            "description=?,status=?,auth_type=?,auth_scope=?,auth_config_json=?,auth_secret_json=?,"
+            "updated_at=? WHERE id=?",
+            (name, type_, url, command, db.jdump(args_val), db.jdump(env_val), description,
+             status, auth_type, auth_scope, db.jdump(auth_cfg), db.jdump(secret), ts,
+             existing["id"]))
+        row_id = int(existing["id"])
+    else:
+        row_id = db.execute(
+            "INSERT INTO mcp_connectors(name,type,url,command,args_json,env_json,description,status,"
+            "auth_type,auth_scope,auth_config_json,auth_secret_json,source,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (name, type_, url, command, db.jdump(args_val), db.jdump(env_val), description,
+             status, auth_type, auth_scope, db.jdump(auth_cfg), db.jdump(secret), "local", ts, ts))
+    row = db.query_one("SELECT * FROM mcp_connectors WHERE id=?", (row_id,))
+    return _ok(_connector_view(row), "已保存")
 
 
 @router.delete("/connectors/{connector_id}")
@@ -1072,30 +1340,80 @@ async def delete_connector(connector_id: int):
 
 @router.post("/connectors/sync-cloud")
 async def sync_cloud_connectors():
-    """从云端拉取同账号 MCP 连接器：按 cloud_id 幂等 upsert，带 authType 区分 CLI 托管。"""
+    """从云端拉取同账号 MCP 连接器：拉管理页全量字段（含 url/认证配置）按 cloud_id 幂等 upsert。"""
     try:
-        rows = await CloudClient().options("mcp")
+        cloud = CloudClient()
+        try:
+            rows = await cloud.mcp_connectors_page(1, 200)
+        except CloudError as e:
+            # 云端分页口不可用（老版本）时退回摘要口，至少名字/认证方式能同步
+            log.warning("cloud mcp page failed, fallback to options: %s", e)
+            rows = await cloud.options("mcp")
         ts = db.now()
         pulled = 0
         for r in rows:
             cid = r.get("id")
             if not cid:
                 continue
-            auth_type = str(r.get("authType") or "NONE").upper()
+            name = str(r.get("name") or "").strip()
+            if not name:
+                continue
+            # options 摘要没有 authScope/authConfig：此时只更新基础字段，不洗掉本地已有认证配置
+            full = ("authScope" in r) or ("authConfig" in r) or ("auth_config" in r)
+            type_ = mcp_auth.norm_type(r.get("type"))
             desc = str(r.get("description") or "")
+            auth_type = mcp_auth.norm_auth(r.get("authType") or r.get("auth_type"))
             existing = db.query_one(
-                "SELECT id FROM mcp_connectors WHERE cloud_id=? AND source='cloud' ORDER BY id LIMIT 1",
-                (cid,))
+                "SELECT * FROM mcp_connectors WHERE cloud_id=? AND source='cloud' "
+                "ORDER BY id LIMIT 1", (cid,))
+            if not full:
+                if existing:
+                    db.execute(
+                        "UPDATE mcp_connectors SET name=?,type=?,auth_type=?,description=?,"
+                        "updated_at=? WHERE id=?",
+                        (name, type_, auth_type, desc, ts, existing["id"]))
+                else:
+                    db.execute(
+                        "INSERT INTO mcp_connectors(name,type,url,command,args_json,env_json,"
+                        "auth_type,auth_scope,auth_config_json,auth_secret_json,description,status,"
+                        "source,cloud_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (name, type_, "", "", "[]", "{}", auth_type, mcp_auth.SCOPE_SHARED,
+                         "{}", "{}", desc, 1, "cloud", int(cid), ts, ts))
+                pulled += 1
+                continue
+            auth_scope = mcp_auth.norm_scope(r.get("authScope") or r.get("auth_scope"))
+            if auth_type == mcp_auth.AUTH_NONE:
+                auth_scope = mcp_auth.SCOPE_SHARED
+            raw_cfg = r.get("authConfig") if r.get("authConfig") is not None \
+                else r.get("auth_config")
+            cfg = raw_cfg if isinstance(raw_cfg, dict) else mcp_auth.soft_loads(raw_cfg)
+            url = str(r.get("url") or "").strip()
+            url_hidden = bool(r.get("urlHidden"))
+            command = str(r.get("command") or "")
+            args_val = _soft_json(r.get("args"), [])
+            if not isinstance(args_val, list):
+                args_val = []
+            env_val = _soft_json(r.get("env"), {})
+            if not isinstance(env_val, dict):
+                env_val = {}
+            status = 1 if r.get("status", True) else 0
             if existing:
-                db.execute("UPDATE mcp_connectors SET name=?,type=?,auth_type=?,description=?,"
-                           "status=1,updated_at=? WHERE id=?",
-                           (r.get("name"), r.get("type"), auth_type, desc, ts, existing["id"]))
+                # 地址没下发（非创建人/非管理员）时保留本地旧值，不能拿空串洗掉
+                final_url = str(existing.get("url") or "") if (url_hidden or not url) else url
+                db.execute(
+                    "UPDATE mcp_connectors SET name=?,type=?,url=?,command=?,args_json=?,"
+                    "env_json=?,auth_type=?,auth_scope=?,auth_config_json=?,description=?,"
+                    "status=?,updated_at=? WHERE id=?",
+                    (name, type_, final_url, command, db.jdump(args_val), db.jdump(env_val),
+                     auth_type, auth_scope, db.jdump(cfg), desc, status, ts, existing["id"]))
             else:
-                db.execute("INSERT INTO mcp_connectors(name,type,url,command,args_json,env_json,"
-                           "auth_type,status,source,cloud_id,description,created_at,updated_at)"
-                           " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (r.get("name"), r.get("type"), r.get("url") or "", "", "[]", "{}",
-                            auth_type, 1, "cloud", cid, desc, ts, ts))
+                db.execute(
+                    "INSERT INTO mcp_connectors(name,type,url,command,args_json,env_json,auth_type,"
+                    "auth_scope,auth_config_json,auth_secret_json,description,status,source,cloud_id,"
+                    "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (name, type_, "" if url_hidden else url, command,
+                     db.jdump(args_val), db.jdump(env_val), auth_type, auth_scope, db.jdump(cfg),
+                     "{}", desc, status, "cloud", int(cid), ts, ts))
             pulled += 1
         return _ok({"pulled": pulled}, f"已同步 {pulled} 个云端连接器")
     except Exception as e:  # noqa: BLE001
@@ -1133,7 +1451,7 @@ def _cloud_mcp_id(connector_id: int):
     if not row:
         return None, _err(404, "连接器不存在")
     if not row.get("cloud_id"):
-        return None, _err(400, "该连接器尚未从云端同步，无法做 CLI 托管认证")
+        return None, _err(400, "该连接器尚未关联云端，请先「保存并同步到云端」")
     return int(row["cloud_id"]), None
 
 
@@ -1179,3 +1497,319 @@ async def connector_cli_logout(connector_id: int, body: dict = None):
         return _err(400, str(e))
     except Exception as e:  # noqa: BLE001
         return _err(400, str(e))
+
+
+# ==================== 连接器认证代理（本地 STATIC / 云端统一认证） ====================
+
+def _connector_row(connector_id: int):
+    return db.query_one("SELECT * FROM mcp_connectors WHERE id=?", (connector_id,))
+
+
+@router.post("/connectors/{connector_id}/auth-connect")
+async def connector_auth_connect(connector_id: int, body: dict = None):
+    """发起现场认证：云端连接代理 /workflow/mcp-auth/{id}/connect；本地只支持 NONE/STATIC。"""
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    auth_type = mcp_auth.norm_auth(row.get("auth_type"))
+    if auth_type == mcp_auth.AUTH_NONE:
+        return _ok({"mode": "NONE", "authorized": True})
+    try:
+        if row.get("cloud_id"):
+            redirect_uri = str((body or {}).get("redirectUri") or "")
+            return _ok(await CloudClient().mcp_auth_connect(int(row["cloud_id"]), redirect_uri))
+        if auth_type == mcp_auth.AUTH_STATIC:
+            return _ok({"mode": "STATIC", **mcp_auth.local_auth_status(row)})
+        return _err(400, "本地连接器不支持 OAUTH/DEVICE/CLI 认证（需要云端授权回调或沙箱），"
+                         "请先「保存并同步到云端」后再认证")
+    except CloudError as e:
+        return _err(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        return _err(400, str(e))
+
+
+@router.get("/connectors/{connector_id}/auth-status")
+async def connector_auth_status(connector_id: int):
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    try:
+        if row.get("cloud_id"):
+            return _ok(await CloudClient().mcp_auth_status(int(row["cloud_id"])))
+        return _ok(mcp_auth.local_auth_status(row))
+    except CloudError as e:
+        return _err(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        return _err(400, str(e))
+
+
+@router.post("/connectors/{connector_id}/auth-poll")
+async def connector_auth_poll(connector_id: int):
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    try:
+        if row.get("cloud_id"):
+            return _ok(await CloudClient().mcp_auth_poll(int(row["cloud_id"])))
+        return _ok(mcp_auth.local_auth_status(row))
+    except CloudError as e:
+        return _err(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        return _err(400, str(e))
+
+
+@router.post("/connectors/{connector_id}/auth-values")
+async def connector_auth_values(connector_id: int, body: dict = None):
+    """保存静态凭证取值（云端代理 /values；本地写 auth_secret_json）。"""
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    values = (body or {}).get("values")
+    if not isinstance(values, dict):
+        return _err(400, "凭证取值必须是 JSON 对象")
+    try:
+        if row.get("cloud_id"):
+            data = await CloudClient().mcp_auth_values(int(row["cloud_id"]), values)
+            return _ok(data, "凭证已保存")
+        if mcp_auth.norm_auth(row.get("auth_type")) != mcp_auth.AUTH_STATIC:
+            return _err(400, "该连接的认证方式不接受手工填写凭证值，请走连接认证")
+        clean = mcp_auth.clean_static_values(values)
+        cfg = mcp_auth.soft_loads(row.get("auth_config_json"))
+        missing = mcp_auth.missing_static_fields(cfg, clean)
+        if missing:
+            return _err(400, f"凭证字段未填写：{'、'.join(missing)}")
+        db.execute("UPDATE mcp_connectors SET auth_secret_json=?, updated_at=? WHERE id=?",
+                   (db.jdump(clean), db.now(), connector_id))
+        return _ok({"authorized": True, "missingFields": [],
+                    "authScope": mcp_auth.norm_scope(row.get("auth_scope"))}, "凭证已保存")
+    except CloudError as e:
+        return _err(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        return _err(400, str(e))
+
+
+@router.post("/connectors/{connector_id}/auth-logout")
+async def connector_auth_logout(connector_id: int):
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    if mcp_auth.norm_auth(row.get("auth_type")) == mcp_auth.AUTH_NONE:
+        return _err(400, "该连接未配置认证，无需断开")
+    try:
+        if row.get("cloud_id"):
+            await CloudClient().mcp_auth_revoke(int(row["cloud_id"]))
+            return _ok(message="已断开认证")
+        db.execute("UPDATE mcp_connectors SET auth_secret_json='{}', updated_at=? WHERE id=?",
+                   (db.now(), connector_id))
+        return _ok(message="已断开认证")
+    except CloudError as e:
+        return _err(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        return _err(400, str(e))
+
+
+@router.post("/connectors/auth-discover")
+async def connector_auth_discover(body: dict):
+    """OAUTH/DEVICE 表单的「发现端点」：代理云端 /workflow/mcp-auth/discover。"""
+    try:
+        cfg_raw = _body_field(body, "authConfig", "auth_config")
+        cfg = {} if cfg_raw is _MISSING else mcp_auth.parse_obj(cfg_raw, "认证配置")
+        data = await CloudClient().mcp_auth_discover(
+            str(body.get("url") or ""),
+            str(body.get("authType") or body.get("auth_type") or "OAUTH"), cfg)
+        return _ok(data)
+    except (mcp_auth.McpAuthError, CloudError, ValueError) as e:
+        return _err(400, str(e))
+
+
+# ==================== 保存并同步到云端 / 测试连接 ====================
+
+@router.post("/connectors/{connector_id}/push-cloud")
+async def connector_push_cloud(connector_id: int):
+    """把本地连接器保存到云端（无 cloud_id 新建，有则修改），成功后回填关联。"""
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    if row.get("source") == "builtin":
+        return _err(400, "内置连接器无需同步到云端")
+    try:
+        payload = _cloud_save_payload(row)
+    except (ValueError, mcp_auth.McpAuthError) as e:
+        return _err(400, str(e))
+    try:
+        cloud = CloudClient()
+        cloud_id = row.get("cloud_id")
+        if cloud_id:
+            await cloud.mcp_server_modify(int(cloud_id), payload)
+        else:
+            data = await cloud.mcp_server_create(payload)
+            cloud_id = int((data or {}).get("id") or 0) if isinstance(data, dict) else 0
+            if not cloud_id:
+                return _err(400, "云端未返回新建连接 id")
+        db.execute("UPDATE mcp_connectors SET cloud_id=?, source='cloud', updated_at=? WHERE id=?",
+                   (int(cloud_id), db.now(), connector_id))
+        return _ok({"cloudId": int(cloud_id)}, "已同步到云端")
+    except CloudError as e:
+        return _err(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        return _err(400, str(e))
+
+
+@router.post("/connectors/test")
+async def test_connector_form(body: dict):
+    """编辑/新增表单里的「测试连接」（未保存）：本地 SDK 真握手；云端关联连接可回退云探测。"""
+    type_ = body.get("type") or mcp_auth.TYPE_STREAMABLE_HTTP
+    name = str(body.get("name") or "").strip() or None
+    result = await mcp_client.test_params(
+        name=name, type_=type_, url=str(body.get("url") or "").strip() or None,
+        command=str(body.get("command") or "").strip() or None,
+        args=body.get("args"), env=body.get("env"),
+        auth_type=body.get("authType", body.get("auth_type")),
+        auth_config=body.get("authConfig", body.get("auth_config")),
+        auth_values=body.get("authValues", body.get("auth_values")),
+        auth_scope=body.get("authScope", body.get("auth_scope")),
+    )
+    cloud_id = body.get("cloudId") or body.get("cloud_id")
+    if not result.get("success") and not result.get("authRequired") and cloud_id:
+        # 云端内网地址本地连不上时，借云端 test-params 再探一次（不落库）
+        try:
+            cfg_raw = body.get("authConfig", body.get("auth_config"))
+            cfg = cfg_raw if isinstance(cfg_raw, dict) else mcp_auth.soft_loads(cfg_raw)
+            args_text = body.get("args")
+            if args_text is not None and not isinstance(args_text, str):
+                args_text = json.dumps(args_text, ensure_ascii=False)
+            env_text = body.get("env")
+            if env_text is not None and not isinstance(env_text, str):
+                env_text = json.dumps(env_text, ensure_ascii=False)
+            cloud = CloudClient()
+            cloud_res = await cloud.mcp_server_test_params({
+                "name": name, "type": type_, "url": body.get("url") or None,
+                "command": body.get("command") or None, "args": args_text, "env": env_text,
+                "auth_type": body.get("authType", body.get("auth_type")),
+                "auth_config": cfg or None,
+                "auth_values": body.get("authValues", body.get("auth_values")),
+                "auth_scope": body.get("authScope", body.get("auth_scope")),
+            })
+            if isinstance(cloud_res, dict) and cloud_res.get("success"):
+                # 云端 test-params 只回 toolCount 不回清单：补一次工具列表把详情带给表单
+                if not cloud_res.get("tools"):
+                    try:
+                        tools = await cloud.mcp_tools(int(cloud_id))
+                        cloud_res["tools"] = tools
+                        cloud_res["toolCount"] = len(tools)
+                    except Exception as te:  # noqa: BLE001
+                        log.warning("cloud test-params attach tools failed: %s", te)
+                return _ok(cloud_res)
+        except Exception as e:  # noqa: BLE001
+            log.warning("cloud test-params fallback failed: %s", e)
+    return _ok(result)
+
+
+@router.post("/connectors/{connector_id}/test")
+async def test_saved_connector(connector_id: int):
+    """已保存连接器的「测试连接」：云端关联优先走云端 test-connection，失败回退本地直连。"""
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    if row.get("source") == "builtin":
+        return _err(400, "内置连接器无需测试连接")
+    cloud_err = None
+    if row.get("cloud_id"):
+        try:
+            data = await CloudClient().mcp_server_test_by_id(int(row["cloud_id"]))
+            if isinstance(data, dict) and (data.get("success") or data.get("errorMessage")):
+                return _ok(data)
+        except Exception as e:  # noqa: BLE001
+            cloud_err = e
+    try:
+        local = await mcp_client.probe(row, timeout=10.0)
+        if local.get("success") or cloud_err is None:
+            return _ok(local)
+        return _err(400, str(cloud_err))
+    except Exception as e:  # noqa: BLE001
+        if cloud_err is not None:
+            return _err(400, str(cloud_err))
+        return _err(400, mcp_client.format_error(e))
+
+
+@router.get("/connectors/{connector_id}/tools")
+async def connector_tools(connector_id: int):
+    """已保存连接器的「测试连接 + 工具清单」：tools/list 本身就是一次真握手。
+
+    云端关联连接优先走云端 tools（云端拿得到 USER 档凭证/沙箱登录态），
+    云端失败或本地连接则本地直连；回执带工具数量、耗时与每个工具的 inputSchema。
+    """
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    if row.get("source") == "builtin":
+        return _err(400, "内置连接器由电脑操控引擎提供工具，无需在线探测")
+    start = time.perf_counter()
+    cloud_err = None
+    items = None
+    if row.get("cloud_id"):
+        try:
+            items = await CloudClient().mcp_tools(int(row["cloud_id"]))
+        except Exception as e:  # noqa: BLE001
+            cloud_err = e
+    if items is None:
+        try:
+            items = await mcp_client.list_tools(row)
+        except Exception as e:  # noqa: BLE001
+            if cloud_err is not None:
+                return _err(400, str(cloud_err))
+            return _err(400, mcp_client.format_error(e))
+    return _ok({
+        "items": items,
+        "total": len(items),
+        "responseTime": int((time.perf_counter() - start) * 1000),
+    })
+
+
+@router.post("/connectors/{connector_id}/call-tool")
+async def connector_call_tool(connector_id: int, body: dict = None):
+    """调用已保存连接器的一个工具（MCP tools/call）：云端关联优先走云端，失败回退本地直连。
+
+    云端把工具返回的 isError 报成 ApiResponse.code=500（CloudError.code=500），
+    这里翻回 {isError:true, content:...} 与本地同形状；认证/参数等业务错误仍按 400 抛出。
+    """
+    row = _connector_row(connector_id)
+    if not row:
+        return _err(404, "连接器不存在")
+    if row.get("source") == "builtin":
+        return _err(400, "内置连接器由电脑操控引擎提供工具，暂不支持在此调用测试")
+    payload = body or {}
+    tool_name = str(payload.get("toolName") or payload.get("tool_name") or "").strip()
+    if not tool_name:
+        return _err(400, "缺少工具名称")
+    arguments = payload.get("arguments")
+    if arguments is None:
+        arguments = payload.get("args")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return _err(400, "调用参数必须是 JSON 对象")
+    cloud_err = None
+    if row.get("cloud_id"):
+        try:
+            data = await CloudClient().mcp_call_tool(int(row["cloud_id"]), tool_name, arguments)
+            return _ok(data if isinstance(data, dict) else {})
+        except CloudError as e:
+            if getattr(e, "code", None) == 500:
+                return _ok({"isError": True, "content": str(e), "urls": [],
+                            "structured": None})
+            cloud_err = e
+        except Exception as e:  # noqa: BLE001
+            cloud_err = e
+    try:
+        result = await asyncio.wait_for(
+            mcp_client.call_tool(row, tool_name, arguments), timeout=90.0)
+        return _ok(result)
+    except asyncio.TimeoutError:
+        if cloud_err is not None:
+            return _err(400, str(cloud_err))
+        return _err(400, "工具调用超时（90s）：服务端未在时限内返回")
+    except Exception as e:  # noqa: BLE001
+        if cloud_err is not None:
+            return _err(400, str(cloud_err))
+        return _err(400, mcp_client.format_error(e))
